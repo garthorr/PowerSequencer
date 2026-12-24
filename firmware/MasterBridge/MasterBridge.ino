@@ -1,10 +1,12 @@
 /**
  * PowerSequencer Master Bridge
- * Refactored Modular Firmware for ESP32 / Olimex / WT32-ETH01
+ * Firmware for Waveshare ESP32-P4-ETH / WT32-ETH01 / Olimex ESP32-POE
  *
- * All strip HTTP I/O (polling + commands) runs on a background FreeRTOS
- * task so loop() stays free for the web server, buttons and LEDs.
+ * All strip HTTP I/O (polling, commands, renames) runs on a background
+ * FreeRTOS task so loop() stays free for the web server, buttons and LEDs.
+ * Only that task writes powerStrips[]; everyone else reads under stateMutex.
  */
+#define FW_VERSION "1.2.0"
 
 #include <ArduinoJson.h>
 #include <HTTPClient.h>
@@ -17,6 +19,7 @@
 #include "Config.h"
 #include "Types.h"
 #include "DiagLog.h"
+#include "DliHttp.h"
 #include "Dashboard.h"
 #include "StatusAggregator.h"
 #include "SequenceEngine.h"
@@ -45,60 +48,89 @@
 #endif
 
 // --- System State ---
-#define MAX_STRIPS 8
 PowerStrip powerStrips[MAX_STRIPS];
-uint8_t stripCount = 0;
+uint8_t stripCount = 0;               // fixed after setup()
+uint8_t rackPending[MAX_STRIPS] = {0}; // queued/in-flight commands per rack
 WebServer server(80);
 Preferences prefs;
 volatile SystemState globalState = SystemState::Off;
-const char* SYS_STATE_NAMES[] = {"off", "on", "mixed", "error", "sequencing", "updating"};
+const char* const SYS_STATE_NAMES[] = {"off", "on", "mixed", "error", "sequencing", "updating"};
+const char* const STRIP_STATE_NAMES[] = {"off", "on", "mixed", "unknown"};
 Adafruit_NeoPixel pixels(NUM_LEDS, LED_PIN, LED_TYPE);
 
 // Runtime-configurable GPIO pins. Defaults come from Config.h for the
-// selected board; the dashboard settings page can override them (stored
-// in Preferences, applied after the restart that saving triggers).
+// selected board; the settings page can override them (stored in
+// Preferences, applied after the restart that saving triggers).
 uint8_t masterButtonPin = MASTER_BUTTON_PIN;
 uint8_t ledPin = LED_PIN;
 uint8_t rackButtonPins[MAX_STRIPS];
 uint8_t rackButtonCount = 0;
 
 // --- Async command processing ---
-// Web handlers and buttons enqueue commands; the network task executes them.
-enum class CmdType : uint8_t { SequenceAll, SingleRack };
+enum class CmdType : uint8_t { SequenceAll, SingleRack, RenameOutlet };
+enum class CmdSource : uint8_t { Web, Button };
 struct Command {
   CmdType type;
+  CmdSource source;
   uint8_t rackIndex;
+  uint8_t outlet;
   bool turnOn;
+  char name[MAX_OUTLET_NAME + 1];
 };
 QueueHandle_t cmdQueue;
-SemaphoreHandle_t stateMutex;  // guards powerStrips[] contents (Strings)
+SemaphoreHandle_t stateMutex;  // guards powerStrips[] and rackPending[]
+TaskHandle_t netTaskHandle = nullptr;
+volatile uint32_t netHeartbeat = 0;  // last sign of life from the network task
+volatile uint32_t restartAt = 0;     // deferred restart so responses flush first
 
-// Set while an OTA flash is in progress; pauses strip I/O and the LED/web
-// loop so the upload gets the CPU and flash bus to itself.
+// Set while an OTA flash is in progress; pauses strip I/O so the upload gets
+// the CPU and network to itself.
 volatile bool otaInProgress = false;
+
+struct StateLock {
+  StateLock() { xSemaphoreTake(stateMutex, portMAX_DELAY); }
+  ~StateLock() { xSemaphoreGive(stateMutex); }
+};
 
 // --- Prototypes ---
 void handleRoot();
 void handleStatus();
+void handleLog();
 void handleSaveConfig();
 void handleSavePins();
+void handleSequence(bool turnOn);
+void handleRackCommand();
+void handleRename();
+void handleNotFound();
 void handleButtons();
 void updateStateIndicator();
-void enqueueCommand(const Command& cmd);
-void applyGlobalState(SystemState next);
-SystemState calculateGlobalState();
+SystemState calculateGlobalStateLocked();
+void recalcGlobalState();
 void loadConfig();
 void networkTask(void* arg);
+bool networkUp();
+String localIp();
 
+// ---------------------------------------------------------------------------
+// Networking
+// ---------------------------------------------------------------------------
 #if USE_ETHERNET
-bool eth_connected = false;
-void WiFiEvent(arduino_event_id_t event) {
+// Events are only logged; networkUp() reads the live interface state, since
+// a static-IP setup may never deliver a GOT_IP event.
+void onNetworkEvent(arduino_event_id_t event) {
   switch (event) {
-    case ARDUINO_EVENT_ETH_GOT_IP: eth_connected = true; break;
-    case ARDUINO_EVENT_ETH_DISCONNECTED: eth_connected = false; break;
+    case ARDUINO_EVENT_ETH_CONNECTED:    DiagLog.log("Ethernet link up"); break;
+    case ARDUINO_EVENT_ETH_GOT_IP:       DiagLog.log("Ethernet got IP " + ETH.localIP().toString()); break;
+    case ARDUINO_EVENT_ETH_LOST_IP:      DiagLog.log("Ethernet lost its IP address"); break;
+    case ARDUINO_EVENT_ETH_DISCONNECTED: DiagLog.log("Ethernet link DOWN (cable or switch?)"); break;
     default: break;
   }
 }
+bool networkUp() { return ETH.linkUp() && ETH.localIP() != IPAddress(0, 0, 0, 0); }
+String localIp() { return ETH.localIP().toString(); }
+#else
+bool networkUp() { return WiFi.status() == WL_CONNECTED; }
+String localIp() { return WiFi.localIP().toString(); }
 #endif
 
 // Why did the device boot? An unexpected reset wipes status and the log,
@@ -116,47 +148,104 @@ const char* resetReasonStr() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Buttons: a press registers only after the input has been stable for
+// BUTTON_DEBOUNCE_MS, so electrical noise on long button wires in a rack
+// can't switch power. A button already held at boot is ignored until it is
+// released, so a stuck button can't toggle racks after a power blip.
+// ---------------------------------------------------------------------------
+struct Button {
+  uint8_t pin = 0;
+  bool stable = false;
+  bool lastRaw = false;
+  uint32_t lastChange = 0;
+};
+Button masterBtn;
+Button rackBtns[MAX_STRIPS];
+
+void initButton(Button& b, uint8_t pin, const String& label) {
+  b.pin = pin;
+  b.lastRaw = b.stable = digitalRead(pin) == LOW;
+  b.lastChange = millis();
+  if (b.stable) DiagLog.log(label + " (GPIO" + String(pin) + ") reads pressed at boot - ignored until released. Stuck button or wiring fault?");
+  if (!pinHasPullup(pin)) DiagLog.log(label + " is on GPIO" + String(pin) + ", which has no internal pull-up: wire a 10k resistor to 3.3V");
+}
+
+bool buttonPressed(Button& b, uint32_t now) {
+  bool raw = digitalRead(b.pin) == LOW;
+  if (raw != b.lastRaw) {
+    b.lastRaw = raw;
+    b.lastChange = now;
+    return false;
+  }
+  if (raw != b.stable && now - b.lastChange >= BUTTON_DEBOUNCE_MS) {
+    b.stable = raw;
+    return raw;
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// Setup / loop
+// ---------------------------------------------------------------------------
 void setup() {
   Serial.begin(115200);
   DiagLog.begin();
-  DiagLog.log(String("Boot, reset reason: ") + resetReasonStr());
+  DiagLog.log(String("PowerSequencer " FW_VERSION " on " BOARD_NAME ", reset reason: ") + resetReasonStr());
 
   stateMutex = xSemaphoreCreateMutex();
-  cmdQueue = xQueueCreate(8, sizeof(Command));
+  cmdQueue = xQueueCreate(16, sizeof(Command));
+  if (!stateMutex || !cmdQueue) {
+    Serial.println("FATAL: could not allocate RTOS objects, restarting");
+    delay(1000);
+    ESP.restart();
+  }
 
   loadConfig();  // also loads the pin assignments used below
 
   pinMode(masterButtonPin, INPUT_PULLUP);
-  for (int i = 0; i < rackButtonCount; i++) {
-    pinMode(rackButtonPins[i], INPUT_PULLUP);
-  }
+  for (uint8_t i = 0; i < rackButtonCount; i++) pinMode(rackButtonPins[i], INPUT_PULLUP);
+  delay(5);  // let the pull-ups settle before taking the boot-time reading
+  initButton(masterBtn, masterButtonPin, "Master button");
+  for (uint8_t i = 0; i < rackButtonCount; i++) initButton(rackBtns[i], rackButtonPins[i], "Rack " + String(i + 1) + " button");
 
   pixels.setPin(ledPin);
   pixels.begin();
-  pixels.setBrightness(50);
+  pixels.setBrightness(LED_BRIGHTNESS);
+  pixels.clear();
   pixels.show();
 
 #if USE_ETHERNET
-  Network.onEvent(WiFiEvent);
+  Network.onEvent(onNetworkEvent);
   ETH.setHostname(OTA_HOSTNAME);
-#if USE_STATIC_IP
-  ETH.config(IPAddress(STATIC_IP), IPAddress(STATIC_GATEWAY), IPAddress(STATIC_SUBNET), IPAddress(STATIC_DNS));
-#endif
   // arduino-esp32 3.x signature: (type, phy_addr, mdc, mdio, power, clock_mode)
-  ETH.begin(ETH_TYPE, ETH_ADDR, ETH_MDC_PIN, ETH_MDIO_PIN, ETH_POWER_PIN, ETH_CLK_MODE);
-  unsigned long start = millis();
-  while (!eth_connected && millis() - start < 10000) { delay(500); Serial.print("."); }
-  DiagLog.log(eth_connected ? "Ethernet up, IP: " + ETH.localIP().toString()
-                            : "Ethernet NOT connected after 10s");
+  if (!ETH.begin(ETH_TYPE, ETH_ADDR, ETH_MDC_PIN, ETH_MDIO_PIN, ETH_POWER_PIN, ETH_CLK_MODE)) {
+    DiagLog.log("Ethernet init FAILED - PHY not detected? Check ETH_BOARD in Config.h");
+  }
+#if USE_STATIC_IP
+  // Must follow ETH.begin(): the interface doesn't exist before it.
+  if (!ETH.config(IPAddress(STATIC_IP), IPAddress(STATIC_GATEWAY), IPAddress(STATIC_SUBNET), IPAddress(STATIC_DNS))) {
+    DiagLog.log("Static IP config FAILED - falling back to DHCP");
+  }
+#endif
+  uint32_t start = millis();
+  while (!networkUp() && millis() - start < 10000) { delay(250); }
+  DiagLog.log(networkUp() ? "Network up, IP: " + localIp()
+                          : String("Ethernet not connected after 10s - will keep trying"));
 #else
   WiFi.mode(WIFI_STA);
   WiFi.setHostname(OTA_HOSTNAME);
+  WiFi.setAutoReconnect(true);
 #if USE_STATIC_IP
-  WiFi.config(IPAddress(STATIC_IP), IPAddress(STATIC_GATEWAY), IPAddress(STATIC_SUBNET), IPAddress(STATIC_DNS));
+  if (!WiFi.config(IPAddress(STATIC_IP), IPAddress(STATIC_GATEWAY), IPAddress(STATIC_SUBNET), IPAddress(STATIC_DNS))) {
+    DiagLog.log("Static IP config FAILED - falling back to DHCP");
+  }
 #endif
   WiFi.begin(WIFI_SSID, WIFI_PASS);
-  while (WiFi.status() != WL_CONNECTED) { delay(500); Serial.print("."); }
-  DiagLog.log("WiFi up, IP: " + WiFi.localIP().toString());
+  uint32_t start = millis();
+  while (!networkUp() && millis() - start < 20000) { delay(250); }
+  DiagLog.log(networkUp() ? "Wi-Fi up, IP: " + localIp()
+                          : String("Wi-Fi not connected after 20s - will keep trying"));
 #endif
 
   ArduinoOTA.setHostname(OTA_HOSTNAME);
@@ -166,69 +255,32 @@ void setup() {
     globalState = SystemState::Updating;
     DiagLog.log("OTA update started");
   });
-  ArduinoOTA.onEnd([]() { otaInProgress = false; });
+  // ArduinoOTA.handle() blocks for the whole upload; refresh LEDs from here.
+  ArduinoOTA.onProgress([](unsigned int, unsigned int) { updateStateIndicator(); });
+  ArduinoOTA.onEnd([]() { DiagLog.log("OTA update complete, rebooting"); });
   ArduinoOTA.onError([](ota_error_t error) {
-    otaInProgress = false;
     DiagLog.log("OTA update FAILED, error " + String((int)error));
-    xSemaphoreTake(stateMutex, portMAX_DELAY);
-    applyGlobalState(calculateGlobalState());
-    xSemaphoreGive(stateMutex);
+    StateLock lock;
+    otaInProgress = false;
+    globalState = calculateGlobalStateLocked();
   });
   ArduinoOTA.begin();
 
   server.on("/", HTTP_GET, handleRoot);
   server.on("/status", HTTP_GET, handleStatus);
-  server.on("/log", HTTP_GET, []() {
-    server.sendHeader("Access-Control-Allow-Origin", "*");
-    server.send(200, "text/plain", DiagLog.dump());
-  });
+  server.on("/log", HTTP_GET, handleLog);
   server.on("/save_config", HTTP_POST, handleSaveConfig);
   server.on("/save_pins", HTTP_POST, handleSavePins);
-  server.on("/on", HTTP_GET, []() { enqueueCommand({CmdType::SequenceAll, 0, true}); server.send(200, "application/json", "{\"success\":true}"); });
-  server.on("/off", HTTP_GET, []() { enqueueCommand({CmdType::SequenceAll, 0, false}); server.send(200, "application/json", "{\"success\":true}"); });
-
-  // Independent Rack Control
-  server.on(UriBraces("/rack/{}/{}"), HTTP_GET, []() {
-    int index = server.pathArg(0).toInt();
-    String cmd = server.pathArg(1);
-    if (index >= 0 && index < stripCount) {
-      enqueueCommand({CmdType::SingleRack, (uint8_t)index, cmd.equalsIgnoreCase("on")});
-      server.send(200, "application/json", "{\"success\":true}");
-    } else { server.send(404); }
-  });
-
-  // Outlet Renaming
-  server.on(UriBraces("/rack/{}/outlet/{}/rename"), HTTP_POST, []() {
-    int index = server.pathArg(0).toInt();
-    int oid = server.pathArg(1).toInt();
-    StaticJsonDocument<256> doc;
-    deserializeJson(doc, server.arg("plain"));
-    String newName = doc["name"].as<String>();
-    if (index >= 0 && index < stripCount && newName.length() > 0) {
-      xSemaphoreTake(stateMutex, portMAX_DELAY);
-      String ip = powerStrips[index].ip;
-      xSemaphoreGive(stateMutex);
-      HTTPClient http;
-      http.setConnectTimeout(1000);
-      http.begin("http://" + ip + "/restapi/relay/outlets/" + String(oid) + "/name/");
-      http.setAuthorization(DLI_USER, DLI_PASS);
-      int code = http.PUT("{\"value\":\"" + newName + "\"}");
-      http.end();
-      if (code == 200 || code == 204) {
-        // Update locally; the periodic poll will confirm.
-        xSemaphoreTake(stateMutex, portMAX_DELAY);
-        if (oid >= 0 && oid < 8) powerStrips[index].outlets[oid].name = newName;
-        xSemaphoreGive(stateMutex);
-        server.send(200);
-      } else server.send(502);
-    } else { server.send(400); }
-  });
-
+  server.on("/on", HTTP_POST, []() { handleSequence(true); });
+  server.on("/off", HTTP_POST, []() { handleSequence(false); });
+  server.on(UriBraces("/rack/{}/outlet/{}/rename"), HTTP_POST, handleRename);
+  server.on(UriBraces("/rack/{}/{}"), HTTP_POST, handleRackCommand);
+  server.onNotFound(handleNotFound);
   server.begin();
 
-  xTaskCreatePinnedToCore(networkTask, "net", 12288, nullptr, 1, nullptr, 0);
-
-  Serial.println("\nReady.");
+  netHeartbeat = millis();
+  xTaskCreatePinnedToCore(networkTask, "net", 12288, nullptr, 1, &netTaskHandle, 0);
+  DiagLog.log("Ready, " + String(stripCount) + " rack(s) configured");
 }
 
 void loop() {
@@ -240,212 +292,179 @@ void loop() {
   server.handleClient();
   handleButtons();
   updateStateIndicator();
+
+  uint32_t now = millis();
+  if (restartAt != 0 && (int32_t)(now - restartAt) >= 0) ESP.restart();
+
+  // A hung HTTP call or a dead task would freeze status silently; the racks
+  // keep their state across a bridge reboot, so restarting is the safe fix.
+  if (now - netHeartbeat > NET_STALL_RESTART_MS) {
+    DiagLog.log("Network task stalled for " + String((now - netHeartbeat) / 1000) + "s - restarting");
+    delay(200);
+    ESP.restart();
+  }
+  delay(1);  // yield; buttons are still sampled ~1000x per second
 }
 
-void enqueueCommand(const Command& cmd) {
+// ---------------------------------------------------------------------------
+// Command queue
+// ---------------------------------------------------------------------------
+const char* sourceName(CmdSource s) { return s == CmdSource::Button ? "button" : "web"; }
+
+bool enqueue(const Command& cmd) {
+  if (xQueueSend(cmdQueue, &cmd, 0) == pdTRUE) return true;
+  DiagLog.log("Command DROPPED: queue full (too many commands at once)");
+  return false;
+}
+
+bool enqueueSequence(bool turnOn, CmdSource src) {
+  Command c{};
+  c.type = CmdType::SequenceAll;
+  c.source = src;
+  c.turnOn = turnOn;
+  if (!enqueue(c)) return false;
+  globalState = SystemState::Sequencing;  // immediate UI feedback
+  DiagLog.log(String("Sequence all ") + (turnOn ? "ON" : "OFF") + " requested (" + sourceName(src) + ")");
+  return true;
+}
+
+bool enqueueRack(uint8_t i, bool turnOn, CmdSource src) {
+  Command c{};
+  c.type = CmdType::SingleRack;
+  c.source = src;
+  c.rackIndex = i;
+  c.turnOn = turnOn;
+  { StateLock lock; rackPending[i]++; }
+  if (!enqueue(c)) {
+    StateLock lock;
+    rackPending[i]--;
+    return false;
+  }
+  DiagLog.log("Rack '" + powerStrips[i].name + "' " + (turnOn ? "ON" : "OFF") + " requested (" + sourceName(src) + ")");
+  return true;
+}
+
+bool enqueueRename(uint8_t i, uint8_t outlet, const String& name) {
+  Command c{};
+  c.type = CmdType::RenameOutlet;
+  c.source = CmdSource::Web;
+  c.rackIndex = i;
+  c.outlet = outlet;
+  strlcpy(c.name, name.c_str(), sizeof(c.name));
+  return enqueue(c);
+}
+
+// ---------------------------------------------------------------------------
+// Network task: the only writer of powerStrips[]
+// ---------------------------------------------------------------------------
+// Copies every poll result field. name/ip are fixed after setup() and read
+// without the lock elsewhere, so they are deliberately never rewritten.
+// Keep in sync with PowerStrip in Types.h.
+void publishStrip(PowerStrip& dst, const PowerStrip& src) {
+  dst.workingEndpoint = src.workingEndpoint;
+  dst.state = src.state;
+  dst.amps = src.amps;
+  dst.ampsValid = src.ampsValid;
+  dst.online = src.online;
+  dst.everPolled = src.everPolled;
+  dst.failCount = src.failCount;
+  dst.outletCount = src.outletCount;
+  dst.nextAmpsProbeMs = src.nextAmpsProbeMs;
+  dst.ampsProbeLogged = src.ampsProbeLogged;
+  dst.lastError = src.lastError;
+  dst.ampsDebug = src.ampsDebug;
+  for (uint8_t j = 0; j < MAX_OUTLETS; j++) dst.outlets[j] = src.outlets[j];
+}
+
+// Polls a private copy without holding the lock, then publishes the result.
+void pollStripSafe(uint8_t i, bool recalc) {
+  PowerStrip tmp;
+  { StateLock lock; tmp = powerStrips[i]; }
+  pollStrip(tmp, networkUp());
+  { StateLock lock; publishStrip(powerStrips[i], tmp); }
+  netHeartbeat = millis();
+  if (recalc) recalcGlobalState();
+}
+
+void runSequence(bool turnOn) {
+  globalState = SystemState::Sequencing;
+  uint8_t accepted = 0;
+  for (uint8_t k = 0; k < stripCount; k++) {
+    // OFF runs in reverse order so the last rack powered on (typically the
+    // amplifiers) is the first powered off, avoiding speaker thumps.
+    uint8_t i = turnOn ? k : stripCount - 1 - k;
+    String name, ip;
+    bool online;
+    { StateLock lock; name = powerStrips[i].name; ip = powerStrips[i].ip; online = powerStrips[i].online; }
+    if (sendBatchCommand(name, ip, turnOn, online)) accepted++;
+    netHeartbeat = millis();
+    if (k + 1 < stripCount) vTaskDelay(pdMS_TO_TICKS(SEQUENCE_DELAY_MS));
+  }
+  for (uint8_t i = 0; i < stripCount; i++) pollStripSafe(i, false);
+  DiagLog.log(String("Sequence ") + (turnOn ? "ON" : "OFF") + " finished: " + String(accepted) + "/" +
+              String(stripCount) + " racks accepted the command");
+  recalcGlobalState();
+}
+
+void runCommand(const Command& cmd) {
   if (cmd.type == CmdType::SequenceAll) {
-    DiagLog.log(String("Command queued: sequence all ") + (cmd.turnOn ? "ON" : "OFF"));
-    // Immediate UI feedback; the task recalculates when done.
-    globalState = SystemState::Sequencing;
+    runSequence(cmd.turnOn);
+    return;
+  }
+  uint8_t i = cmd.rackIndex;
+  if (i >= stripCount) return;
+  String name, ip;
+  bool online;
+  { StateLock lock; name = powerStrips[i].name; ip = powerStrips[i].ip; online = powerStrips[i].online; }
+
+  if (cmd.type == CmdType::SingleRack) {
+    sendBatchCommand(name, ip, cmd.turnOn, online);
+    pollStripSafe(i, false);
+    { StateLock lock; if (rackPending[i] > 0) rackPending[i]--; }
+    recalcGlobalState();
   } else {
-    DiagLog.log("Command queued: rack " + String(cmd.rackIndex) + (cmd.turnOn ? " ON" : " OFF"));
+    renameOutlet(name, ip, cmd.outlet, String(cmd.name));
+    pollStripSafe(i, true);
   }
-  xQueueSend(cmdQueue, &cmd, 0);
 }
 
-// Caller must hold stateMutex. Logs transitions, with the per-rack failure
-// reasons when entering the error state, so /log explains every flip.
-void applyGlobalState(SystemState next) {
-  if (next == globalState) return;
-  String msg = String("Global state: ") + SYS_STATE_NAMES[(uint8_t)globalState] +
-               " -> " + SYS_STATE_NAMES[(uint8_t)next];
-  if (next == SystemState::Error) {
-    for (uint8_t i = 0; i < stripCount; i++) {
-      if (!powerStrips[i].online) {
-        msg += " | '" + powerStrips[i].name + "' offline: " + powerStrips[i].lastError;
-      }
-    }
-  }
-  globalState = next;
-  DiagLog.log(msg);
-}
+void networkTask(void*) {
+  netHeartbeat = millis();
+  // Poll everything once right away so status and LEDs fill in quickly.
+  for (uint8_t i = 0; i < stripCount; i++) pollStripSafe(i, false);
+  recalcGlobalState();
 
-// Reads a strip's address fields, polls it without holding the lock,
-// then publishes the results.
-void pollStripSafe(uint8_t i) {
-  xSemaphoreTake(stateMutex, portMAX_DELAY);
-  PowerStrip tmp = powerStrips[i];
-  xSemaphoreGive(stateMutex);
-
-  pollStrip(tmp);
-
-  xSemaphoreTake(stateMutex, portMAX_DELAY);
-  powerStrips[i].workingEndpoint = tmp.workingEndpoint;
-  powerStrips[i].state = tmp.state;
-  powerStrips[i].amps = tmp.amps;
-  powerStrips[i].online = tmp.online;
-  powerStrips[i].lastError = tmp.lastError;
-  powerStrips[i].ampsDebug = tmp.ampsDebug;
-  powerStrips[i].ampsProbeLogged = tmp.ampsProbeLogged;
-  for (int j = 0; j < 8; j++) powerStrips[i].outlets[j] = tmp.outlets[j];
-  // Keep showing Sequencing while commands are still queued.
-  if (uxQueueMessagesWaiting(cmdQueue) == 0) applyGlobalState(calculateGlobalState());
-  xSemaphoreGive(stateMutex);
-}
-
-String stripIp(uint8_t i) {
-  xSemaphoreTake(stateMutex, portMAX_DELAY);
-  String ip = powerStrips[i].ip;
-  xSemaphoreGive(stateMutex);
-  return ip;
-}
-
-void networkTask(void* arg) {
-  uint8_t currentStrip = 0;
-  uint32_t lastPoll = 0;
+  uint8_t next = 0;
+  uint32_t lastPoll = millis();
   Command cmd;
   for (;;) {
+    netHeartbeat = millis();
     if (otaInProgress) {
       vTaskDelay(pdMS_TO_TICKS(50));
       continue;
     }
     if (xQueueReceive(cmdQueue, &cmd, pdMS_TO_TICKS(50)) == pdTRUE) {
-      if (cmd.type == CmdType::SequenceAll) {
-        globalState = SystemState::Sequencing;
-        for (uint8_t i = 0; i < stripCount; i++) {
-          sendBatchCommand(stripIp(i), cmd.turnOn ? "ON" : "OFF");
-          if (i < stripCount - 1) vTaskDelay(pdMS_TO_TICKS(SEQUENCE_DELAY_MS));
-        }
-        for (uint8_t i = 0; i < stripCount; i++) pollStripSafe(i);
-      } else {
-        sendBatchCommand(stripIp(cmd.rackIndex), cmd.turnOn ? "ON" : "OFF");
-        pollStripSafe(cmd.rackIndex);
-      }
-    } else if (stripCount > 0 && millis() - lastPoll >= POLL_INTERVAL_MS) {
+      runCommand(cmd);
+    } else if (millis() - lastPoll >= POLL_INTERVAL_MS) {
       lastPoll = millis();
-      pollStripSafe(currentStrip);
-      currentStrip = (currentStrip + 1) % stripCount;
+      pollStripSafe(next, true);
+      next = (next + 1) % stripCount;
     }
   }
 }
 
-// Non-blocking edge-triggered buttons with 50ms debounce.
-void handleButtons() {
-  uint32_t now = millis();
-
-  static bool masterPressed = false;
-  static uint32_t masterChanged = 0;
-  bool raw = digitalRead(masterButtonPin) == LOW;
-  if (raw != masterPressed && now - masterChanged > 50) {
-    masterPressed = raw;
-    masterChanged = now;
-    if (masterPressed && globalState != SystemState::Sequencing) {
-      enqueueCommand({CmdType::SequenceAll, 0, globalState != SystemState::On});
-    }
-  }
-
-  static bool rackPressed[MAX_STRIPS] = {false};
-  static uint32_t rackChanged[MAX_STRIPS] = {0};
-  for (uint8_t i = 0; i < stripCount && i < rackButtonCount; i++) {
-    bool r = digitalRead(rackButtonPins[i]) == LOW;
-    if (r != rackPressed[i] && now - rackChanged[i] > 50) {
-      rackPressed[i] = r;
-      rackChanged[i] = now;
-      if (r) {
-        enqueueCommand({CmdType::SingleRack, i, powerStrips[i].state != StripState::On});
-      }
-    }
-  }
-}
-
-bool validPin(int p) { return p >= 0 && p <= 54; }
-
-void loadConfig() {
-  // Pin defaults from Config.h for the selected board.
-  rackButtonCount = sizeof(RACK_BUTTON_PINS);
-  if (rackButtonCount > MAX_STRIPS) rackButtonCount = MAX_STRIPS;
-  memcpy(rackButtonPins, RACK_BUTTON_PINS, rackButtonCount);
-
-  prefs.begin("sequencer", false);
-  String json = prefs.getString("config", "");
-  String pinJson = prefs.getString("pins", "");
-  prefs.end();
-
-  if (json.length() > 0) {
-    StaticJsonDocument<2048> doc;
-    if (!deserializeJson(doc, json)) {
-      JsonArray arr = doc.as<JsonArray>();
-      stripCount = 0;
-      for (JsonVariant v : arr) {
-        if (stripCount >= MAX_STRIPS) break;
-        powerStrips[stripCount].name = v["name"].as<String>();
-        powerStrips[stripCount].ip = v["ip"].as<String>();
-        stripCount++;
-      }
-    }
-  }
-  if (stripCount == 0) {
-    powerStrips[0] = {"Rack 1", "192.168.0.101", "", StripState::Unknown, 0, false};
-    stripCount = 1;
-  }
-
-  if (pinJson.length() > 0) {
-    StaticJsonDocument<256> doc;
-    if (!deserializeJson(doc, pinJson)) {
-      if (validPin(doc["master"] | -1)) masterButtonPin = doc["master"];
-      if (validPin(doc["led"] | -1)) ledPin = doc["led"];
-      JsonArray arr = doc["rack"];
-      if (!arr.isNull()) {
-        rackButtonCount = 0;
-        for (JsonVariant v : arr) {
-          if (rackButtonCount >= MAX_STRIPS || !validPin(v | -1)) break;
-          rackButtonPins[rackButtonCount++] = v.as<uint8_t>();
-        }
-      }
-    }
-  }
-  String pinList;
-  for (uint8_t i = 0; i < rackButtonCount; i++) {
-    if (i) pinList += ",";
-    pinList += String(rackButtonPins[i]);
-  }
-  DiagLog.log("Pins: master=" + String(masterButtonPin) + " led=" + String(ledPin) +
-              " rack=" + pinList + (pinJson.length() ? " (saved)" : " (defaults)"));
-}
-
-void handleSaveConfig() {
-  StaticJsonDocument<2048> doc;
-  if (deserializeJson(doc, server.arg("plain"))) { server.send(400, "text/plain", "Invalid JSON"); return; }
-  prefs.begin("sequencer", false);
-  prefs.putString("config", server.arg("plain"));
-  prefs.end();
-  server.send(200);
-  delay(500); ESP.restart();
-}
-
-void handleSavePins() {
-  StaticJsonDocument<256> doc;
-  if (deserializeJson(doc, server.arg("plain"))) { server.send(400, "text/plain", "Invalid JSON"); return; }
-  if (!validPin(doc["master"] | -1) || !validPin(doc["led"] | -1) || doc["rack"].as<JsonArray>().isNull()) {
-    server.send(400, "text/plain", "Need master, led and rack[] GPIO numbers");
-    return;
-  }
-  prefs.begin("sequencer", false);
-  prefs.putString("pins", server.arg("plain"));
-  prefs.end();
-  DiagLog.log("Pin config saved, restarting");
-  server.send(200);
-  delay(500); ESP.restart();
-}
-
-// Caller must hold stateMutex (or be the only writer).
-SystemState calculateGlobalState() {
+// ---------------------------------------------------------------------------
+// Global state
+// ---------------------------------------------------------------------------
+SystemState calculateGlobalStateLocked() {
   bool anyOn = false, anyOff = false, anyError = false;
   for (uint8_t i = 0; i < stripCount; i++) {
-    if (!powerStrips[i].online) anyError = true;
-    else if (powerStrips[i].state == StripState::On) anyOn = true;
-    else if (powerStrips[i].state == StripState::Off) anyOff = true;
-    else if (powerStrips[i].state == StripState::Mixed) { anyOn = true; anyOff = true; }
+    const PowerStrip& s = powerStrips[i];
+    if (!s.everPolled) continue;
+    if (!s.online) { anyError = true; continue; }
+    if (s.state == StripState::On) anyOn = true;
+    else if (s.state == StripState::Off) anyOff = true;
+    else if (s.state == StripState::Mixed) { anyOn = true; anyOff = true; }
   }
   if (anyError) return SystemState::Error;
   if (anyOn && anyOff) return SystemState::Mixed;
@@ -453,70 +472,442 @@ SystemState calculateGlobalState() {
   return SystemState::Off;
 }
 
-void handleStatus() {
-  DynamicJsonDocument doc(6144);
-  doc["power"] = SYS_STATE_NAMES[(uint8_t)globalState];
-  JsonArray strips = doc.createNestedArray("strips");
-  float totalCurrent = 0;
-  xSemaphoreTake(stateMutex, portMAX_DELAY);
+// Recomputes the system state unless more commands are waiting (keep showing
+// Sequencing until they're done). Logs every transition, with each offline
+// rack's reason when entering the error state, so /log explains every flip.
+void recalcGlobalState() {
+  if (otaInProgress || uxQueueMessagesWaiting(cmdQueue) > 0) return;
+  String msg;
+  {
+    StateLock lock;
+    SystemState next = calculateGlobalStateLocked();
+    if (next == globalState) return;
+    msg = String("System state: ") + SYS_STATE_NAMES[(uint8_t)globalState] + " -> " + SYS_STATE_NAMES[(uint8_t)next];
+    if (next == SystemState::Error) {
+      for (uint8_t i = 0; i < stripCount; i++) {
+        if (powerStrips[i].everPolled && !powerStrips[i].online) {
+          msg += " | '" + powerStrips[i].name + "' offline: " + powerStrips[i].lastError;
+        }
+      }
+    }
+    globalState = next;
+  }
+  DiagLog.log(msg);
+}
+
+// Master button: if any reachable rack has power, sequence everything OFF;
+// otherwise sequence ON. Unlike toggling on the system state, this still
+// works when one rack is offline (system state "error").
+bool anyRackOn() {
+  StateLock lock;
   for (uint8_t i = 0; i < stripCount; i++) {
-    JsonObject s = strips.createNestedObject();
-    s["name"] = powerStrips[i].name; s["ip"] = powerStrips[i].ip;
-    s["current"] = powerStrips[i].amps; s["current_available"] = powerStrips[i].online;
-    s["last_error"] = powerStrips[i].lastError;
-    s["amps_debug"] = powerStrips[i].ampsDebug;
-    if (powerStrips[i].online) totalCurrent += powerStrips[i].amps;
-    JsonArray o_arr = s.createNestedArray("outlets");
-    for (int j=0; j<8; j++) {
-      JsonObject o = o_arr.createNestedObject();
-      o["name"] = powerStrips[i].outlets[j].name;
-      o["state"] = powerStrips[i].outlets[j].state;
+    if (powerStrips[i].online &&
+        (powerStrips[i].state == StripState::On || powerStrips[i].state == StripState::Mixed)) return true;
+  }
+  return false;
+}
+
+void handleButtons() {
+  uint32_t now = millis();
+
+  if (buttonPressed(masterBtn, now)) {
+    if (globalState == SystemState::Sequencing) {
+      DiagLog.log("Master button ignored: a sequence is already running");
+    } else {
+      enqueueSequence(!anyRackOn(), CmdSource::Button);
     }
   }
-  xSemaphoreGive(stateMutex);
+
+  for (uint8_t i = 0; i < stripCount && i < rackButtonCount; i++) {
+    if (buttonPressed(rackBtns[i], now)) {
+      bool turnOn;
+      { StateLock lock; turnOn = powerStrips[i].state != StripState::On; }
+      enqueueRack(i, turnOn, CmdSource::Button);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
+bool validHost(const String& h) {
+  if (h.length() == 0 || h.length() > 64) return false;
+  if (h[0] == '.' || h[0] == '-' || h[0] == ':') return false;
+  for (unsigned int i = 0; i < h.length(); i++) {
+    char c = h[i];
+    if (!isalnum((unsigned char)c) && c != '.' && c != '-' && c != ':') return false;
+  }
+  return true;
+}
+
+String usablePinList() {
+  String out;
+  for (uint8_t p : USABLE_PINS) {
+    if (out.length()) out += ", ";
+    out += String(p);
+  }
+  return out;
+}
+
+// Returns an error message, or "" if the pin set is safe to apply.
+String validatePins(int master, int led, const int* rack, uint8_t rackCount) {
+  int all[MAX_STRIPS + 2];
+  uint8_t n = 0;
+  all[n++] = master;
+  all[n++] = led;
+  for (uint8_t i = 0; i < rackCount; i++) all[n++] = rack[i];
+
+  for (uint8_t i = 0; i < n; i++) {
+    if (!pinUsable(all[i])) {
+      return "GPIO " + String(all[i]) + " can't be used on " BOARD_NAME ". Usable: " + usablePinList();
+    }
+    for (uint8_t j = 0; j < i; j++) {
+      if (all[i] == all[j]) return "GPIO " + String(all[i]) + " is assigned more than once";
+    }
+  }
+  if (!pinCanOutput(led)) return "GPIO " + String(led) + " is input-only and can't drive the LEDs";
+  return "";
+}
+
+void loadConfig() {
+  rackButtonCount = min((size_t)MAX_STRIPS, sizeof(RACK_BUTTON_PINS));
+  memcpy(rackButtonPins, RACK_BUTTON_PINS, rackButtonCount);
+
+  prefs.begin("sequencer", true);
+  String json = prefs.getString("config", "");
+  String pinJson = prefs.getString("pins", "");
+  prefs.end();
+
+  if (json.length() > 0) {
+    DynamicJsonDocument doc(3072);
+    if (!deserializeJson(doc, json) && doc.is<JsonArray>()) {
+      for (JsonVariant v : doc.as<JsonArray>()) {
+        if (stripCount >= MAX_STRIPS) break;
+        String ip = v["ip"] | "";
+        ip.trim();
+        if (!validHost(ip)) {
+          DiagLog.log("Skipping saved rack with invalid address '" + ip + "'");
+          continue;
+        }
+        String name = v["name"] | "";
+        name.trim();
+        if (name.length() == 0) name = "Rack " + String(stripCount + 1);
+        powerStrips[stripCount].name = name;
+        powerStrips[stripCount].ip = ip;
+        stripCount++;
+      }
+    } else {
+      DiagLog.log("Saved rack config is corrupt - using default");
+    }
+  }
+  if (stripCount == 0) {
+    powerStrips[0].name = "Rack 1";
+    powerStrips[0].ip = "192.168.0.101";
+    stripCount = 1;
+  }
+
+  if (pinJson.length() > 0) {
+    DynamicJsonDocument doc(512);
+    String err = "unreadable";
+    if (!deserializeJson(doc, pinJson)) {
+      int master = doc["master"] | -1;
+      int led = doc["led"] | -1;
+      int rack[MAX_STRIPS];
+      uint8_t n = 0;
+      for (JsonVariant v : doc["rack"].as<JsonArray>()) {
+        if (n < MAX_STRIPS) rack[n++] = v | -1;
+      }
+      err = validatePins(master, led, rack, n);
+      if (err.length() == 0) {
+        masterButtonPin = master;
+        ledPin = led;
+        rackButtonCount = n;
+        for (uint8_t i = 0; i < n; i++) rackButtonPins[i] = rack[i];
+      }
+    }
+    if (err.length()) DiagLog.log("Saved pin config rejected (" + err + ") - using defaults");
+  }
+
+  String pinList;
+  for (uint8_t i = 0; i < rackButtonCount; i++) {
+    if (i) pinList += ",";
+    pinList += String(rackButtonPins[i]);
+  }
+  DiagLog.log("Pins: master=" + String(masterButtonPin) + " led=" + String(ledPin) + " rack=" + pinList);
+}
+
+// ---------------------------------------------------------------------------
+// Web handlers
+// ---------------------------------------------------------------------------
+void sendText(int code, const String& msg) {
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(code, "text/plain", msg);
+}
+
+void sendOk() {
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", "{\"success\":true}");
+}
+
+// Strict decimal index parse: "abc" or "1x" must not silently become 0.
+int parseIndex(const String& s, int limit) {
+  if (s.length() == 0 || s.length() > 3) return -1;
+  for (unsigned int i = 0; i < s.length(); i++) {
+    if (!isdigit((unsigned char)s[i])) return -1;
+  }
+  int v = s.toInt();
+  return v < limit ? v : -1;
+}
+
+void handleSequence(bool turnOn) {
+  if (globalState == SystemState::Updating) { sendText(503, "Firmware update in progress"); return; }
+  if (globalState == SystemState::Sequencing) { sendText(409, "A sequence is already running"); return; }
+  if (!enqueueSequence(turnOn, CmdSource::Web)) { sendText(503, "Bridge is busy, try again"); return; }
+  sendOk();
+}
+
+void handleRackCommand() {
+  int i = parseIndex(server.pathArg(0), stripCount);
+  if (i < 0) { sendText(404, "No such rack"); return; }
+  String cmd = server.pathArg(1);
+  bool turnOn;
+  if (cmd.equalsIgnoreCase("on")) turnOn = true;
+  else if (cmd.equalsIgnoreCase("off")) turnOn = false;
+  else { sendText(400, "Command must be 'on' or 'off'"); return; }
+  if (!enqueueRack(i, turnOn, CmdSource::Web)) { sendText(503, "Bridge is busy, try again"); return; }
+  sendOk();
+}
+
+void handleRename() {
+  int i = parseIndex(server.pathArg(0), stripCount);
+  int outlet = parseIndex(server.pathArg(1), MAX_OUTLETS);
+  if (i < 0 || outlet < 0) { sendText(404, "No such rack or outlet"); return; }
+  {
+    StateLock lock;
+    if (outlet >= powerStrips[i].outletCount) outlet = -1;
+  }
+  if (outlet < 0) { sendText(404, "No such outlet"); return; }
+
+  DynamicJsonDocument doc(256);
+  if (deserializeJson(doc, server.arg("plain"))) { sendText(400, "Invalid JSON"); return; }
+  String name = doc["name"] | "";
+  name.trim();
+  if (name.length() == 0 || name.length() > MAX_OUTLET_NAME) {
+    sendText(400, "Name must be 1-" + String(MAX_OUTLET_NAME) + " characters");
+    return;
+  }
+  for (unsigned int k = 0; k < name.length(); k++) {
+    if (name[k] < 0x20 || name[k] > 0x7E) { sendText(400, "Name may only use plain ASCII characters"); return; }
+  }
+  if (!enqueueRename(i, outlet, name)) { sendText(503, "Bridge is busy, try again"); return; }
+  server.send(202, "application/json", "{\"queued\":true}");
+}
+
+void handleSaveConfig() {
+  DynamicJsonDocument in(3072);
+  if (deserializeJson(in, server.arg("plain")) || !in.is<JsonArray>()) {
+    sendText(400, "Expected a JSON list of racks");
+    return;
+  }
+  JsonArray arr = in.as<JsonArray>();
+  if (arr.size() == 0 || arr.size() > MAX_STRIPS) {
+    sendText(400, "Configure between 1 and " + String(MAX_STRIPS) + " racks");
+    return;
+  }
+
+  DynamicJsonDocument out(3072);
+  JsonArray outArr = out.to<JsonArray>();
+  String seen[MAX_STRIPS];
+  uint8_t n = 0;
+  for (JsonVariant v : arr) {
+    String label = "Rack " + String(n + 1);
+    String name = v["name"] | "";
+    String ip = v["ip"] | "";
+    name.trim();
+    ip.trim();
+    if (name.length() == 0) name = label;
+    if (name.length() > 32) { sendText(400, label + ": name is longer than 32 characters"); return; }
+    if (!validHost(ip)) { sendText(400, label + ": '" + ip + "' is not a valid IP address or hostname"); return; }
+    for (uint8_t k = 0; k < n; k++) {
+      if (seen[k].equalsIgnoreCase(ip)) { sendText(400, label + ": " + ip + " is already used by rack " + String(k + 1)); return; }
+    }
+    seen[n++] = ip;
+    JsonObject o = outArr.createNestedObject();
+    o["name"] = name;
+    o["ip"] = ip;
+  }
+
+  String body;
+  serializeJson(out, body);
+  prefs.begin("sequencer", false);
+  size_t written = prefs.putString("config", body);
+  prefs.end();
+  if (written == 0) { sendText(500, "Could not write settings to flash"); return; }
+
+  DiagLog.log("Rack config saved (" + String(n) + " racks) - restarting");
+  sendOk();
+  restartAt = millis() + 750;
+}
+
+void handleSavePins() {
+  DynamicJsonDocument doc(512);
+  if (deserializeJson(doc, server.arg("plain")) || !doc.is<JsonObject>()) { sendText(400, "Invalid JSON"); return; }
+
+  if (doc["reset"] | false) {
+    prefs.begin("sequencer", false);
+    prefs.remove("pins");
+    prefs.end();
+    DiagLog.log("Pin config reset to defaults - restarting");
+    sendOk();
+    restartAt = millis() + 750;
+    return;
+  }
+
+  int master = doc["master"] | -1;
+  int led = doc["led"] | -1;
+  JsonArray rackArr = doc["rack"].as<JsonArray>();
+  if (rackArr.isNull()) { sendText(400, "Need master, led and rack GPIO numbers"); return; }
+  if (rackArr.size() > MAX_STRIPS) { sendText(400, "At most " + String(MAX_STRIPS) + " rack buttons"); return; }
+  int rack[MAX_STRIPS];
+  uint8_t n = 0;
+  for (JsonVariant v : rackArr) rack[n++] = v | -1;
+
+  String err = validatePins(master, led, rack, n);
+  if (err.length()) { sendText(400, err); return; }
+
+  DynamicJsonDocument out(512);
+  out["master"] = master;
+  out["led"] = led;
+  JsonArray outRack = out.createNestedArray("rack");
+  for (uint8_t i = 0; i < n; i++) outRack.add(rack[i]);
+  String body;
+  serializeJson(out, body);
+
+  prefs.begin("sequencer", false);
+  size_t written = prefs.putString("pins", body);
+  prefs.end();
+  if (written == 0) { sendText(500, "Could not write settings to flash"); return; }
+
+  DiagLog.log("Pin config saved - restarting");
+  sendOk();
+  restartAt = millis() + 750;
+}
+
+void handleStatus() {
+  DynamicJsonDocument doc(12288);
+  doc["power"] = SYS_STATE_NAMES[(uint8_t)globalState];
+  doc["fw"] = FW_VERSION;
+  doc["board"] = BOARD_NAME;
+  doc["uptime_s"] = uptimeSeconds();
+  doc["ip"] = localIp();
+  doc["network_up"] = networkUp();
+  doc["heap_free"] = ESP.getFreeHeap();
+  doc["heap_min"] = ESP.getMinFreeHeap();
+  if (netTaskHandle) doc["net_stack_free"] = uxTaskGetStackHighWaterMark(netTaskHandle);
+
+  JsonArray strips = doc.createNestedArray("strips");
+  float totalCurrent = 0;
+  {
+    StateLock lock;
+    for (uint8_t i = 0; i < stripCount; i++) {
+      const PowerStrip& p = powerStrips[i];
+      JsonObject s = strips.createNestedObject();
+      s["name"] = p.name;
+      s["ip"] = p.ip;
+      s["state"] = p.everPolled ? STRIP_STATE_NAMES[(uint8_t)p.state] : "unknown";
+      s["online"] = p.online;
+      s["polled"] = p.everPolled;
+      s["busy"] = rackPending[i] > 0;
+      s["current"] = p.amps;
+      s["amps_valid"] = p.ampsValid;
+      s["current_available"] = p.online;  // kept for older clients
+      s["last_error"] = p.lastError;
+      s["amps_debug"] = p.ampsDebug;
+      if (p.online && p.ampsValid) totalCurrent += p.amps;
+      JsonArray outlets = s.createNestedArray("outlets");
+      for (uint8_t j = 0; j < p.outletCount; j++) {
+        JsonObject o = outlets.createNestedObject();
+        o["name"] = p.outlets[j].name;
+        o["state"] = p.outlets[j].state;
+      }
+    }
+  }
   doc["total_current"] = totalCurrent;
+
   JsonObject pins = doc.createNestedObject("pins");
   pins["master"] = masterButtonPin;
   pins["led"] = ledPin;
   JsonArray rackPins = pins.createNestedArray("rack");
   for (uint8_t i = 0; i < rackButtonCount; i++) rackPins.add(rackButtonPins[i]);
-  String res; serializeJson(doc, res);
+  JsonArray usable = pins.createNestedArray("usable");
+  for (uint8_t p : USABLE_PINS) usable.add(p);
+
+  String res;
+  serializeJson(doc, res);
   server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.sendHeader("Cache-Control", "no-store");
   server.send(200, "application/json", res);
 }
 
+void handleLog() {
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  sendText(200, DiagLog.dump());
+}
+
 void handleRoot() {
-  server.sendHeader("Content-Encoding", "identity");
+  // no-cache: after an OTA update the browser must fetch the new dashboard.
+  server.sendHeader("Cache-Control", "no-cache");
   server.send_P(200, "text/html", (const char*)INDEX_HTML, INDEX_HTML_SIZE);
 }
 
-void updateStateIndicator() {
-  static unsigned long lastToggle = 0;
-  static bool flashState = false;
-  if (millis() - lastToggle >= 300) {
-    lastToggle = millis();
-    flashState = !flashState;
+void handleNotFound() {
+  String uri = server.uri();
+  // Power controls are POST-only so link previews, browser prefetching or a
+  // revisited bookmark can never switch equipment.
+  if (server.method() == HTTP_GET && (uri == "/on" || uri == "/off" || uri.startsWith("/rack/"))) {
+    sendText(405, "Use POST for power commands");
+    return;
   }
+  sendText(404, "Not found");
+}
 
-  uint32_t colors[NUM_LEDS];
-  for (uint8_t i = 0; i < NUM_LEDS; i++) {
-    if (i >= stripCount) {
-      colors[i] = 0;
-      continue;
+// ---------------------------------------------------------------------------
+// Status LEDs
+// ---------------------------------------------------------------------------
+void updateStateIndicator() {
+  static uint32_t lastUpdate = 0;
+  uint32_t now = millis();
+  if (now - lastUpdate < 20) return;
+  lastUpdate = now;
+  bool flash = (now / 300) % 2;
+
+  struct Snap { bool online, polled, busy; StripState state; } snap[NUM_LEDS];
+  uint8_t n = min((uint8_t)NUM_LEDS, stripCount);
+  {
+    StateLock lock;
+    for (uint8_t i = 0; i < n; i++) {
+      snap[i] = {powerStrips[i].online, powerStrips[i].everPolled, rackPending[i] > 0, powerStrips[i].state};
     }
+  }
+  SystemState sys = globalState;
 
-    if (globalState == SystemState::Updating) {
-      colors[i] = flashState ? pixels.Color(255, 0, 255) : 0; // Flashing Purple
-    } else if (globalState == SystemState::Sequencing) {
-      colors[i] = flashState ? pixels.Color(0, 0, 255) : 0; // Flashing Blue
-    } else if (!powerStrips[i].online) {
-      colors[i] = flashState ? pixels.Color(255, 0, 0) : 0; // Flashing Red
+  uint32_t colors[NUM_LEDS] = {0};
+  for (uint8_t i = 0; i < n; i++) {
+    const Snap& s = snap[i];
+    if (sys == SystemState::Updating) {
+      colors[i] = flash ? pixels.Color(255, 0, 255) : 0;      // flashing purple
+    } else if (sys == SystemState::Sequencing || s.busy) {
+      colors[i] = flash ? pixels.Color(0, 0, 255) : 0;        // flashing blue: command in progress
+    } else if (!s.polled) {
+      colors[i] = pixels.Color(60, 60, 60);                   // dim white: connecting
+    } else if (!s.online) {
+      colors[i] = flash ? pixels.Color(255, 0, 0) : 0;        // flashing red: offline
     } else {
-      switch (powerStrips[i].state) {
-        case StripState::On:    colors[i] = pixels.Color(0, 255, 0); break;
-        case StripState::Off:   colors[i] = pixels.Color(20, 0, 0);  break; // Dim red
-        case StripState::Mixed: colors[i] = pixels.Color(255, 100, 0); break; // Orange
-        default:                colors[i] = pixels.Color(10, 10, 10); break;
+      switch (s.state) {
+        case StripState::On:    colors[i] = pixels.Color(0, 255, 0);   break; // green
+        case StripState::Off:   colors[i] = pixels.Color(90, 0, 0);    break; // dim red
+        case StripState::Mixed: colors[i] = pixels.Color(255, 100, 0); break; // orange
+        default:                colors[i] = pixels.Color(60, 60, 60);  break; // dim white
       }
     }
   }

@@ -45,11 +45,12 @@
         display: flex;
         flex-direction: column;
         align-items: center;
-        gap: 2rem;
+        gap: 1.5rem;
       }
 
-      header { text-align: center; width: 100%; max-width: 600px; display: flex; justify-content: space-between; align-items: center; }
+      header { width: 100%; max-width: 600px; display: flex; justify-content: space-between; align-items: center; }
       h1 { margin: 0; font-size: 1.5rem; }
+      h3 { margin: 0 0 0.25rem; }
 
       .main-card {
         background: var(--card-bg);
@@ -62,9 +63,23 @@
         display: flex;
         flex-direction: column;
         gap: 1.5rem;
+        transition: opacity 0.3s;
       }
+      .main-card.stale { opacity: 0.5; }
+      @media (max-width: 480px) { .main-card { padding: 1.25rem; } }
 
       .hidden { display: none !important; }
+
+      .banner {
+        width: 100%;
+        max-width: 600px;
+        padding: 0.75rem 1rem;
+        border-radius: 0.75rem;
+        background: color-mix(in srgb, var(--error) 18%, var(--card-bg));
+        border: 1px solid var(--error);
+        font-weight: 600;
+        text-align: center;
+      }
 
       .status-banner {
         display: flex;
@@ -75,19 +90,21 @@
         background: color-mix(in srgb, var(--accent) 10%, transparent);
       }
 
-      .state-badge {
-        padding: 0.5rem 1rem;
+      .state-badge, .pill {
         border-radius: 2rem;
         font-weight: bold;
         text-transform: uppercase;
-        font-size: 0.875rem;
+        white-space: nowrap;
+        background: var(--muted);
+        color: white;
       }
+      .state-badge { padding: 0.5rem 1rem; font-size: 0.875rem; }
+      .pill { padding: 0.15rem 0.55rem; font-size: 0.65rem; vertical-align: middle; }
 
-      .state-badge[data-state="on"] { background: var(--on); color: white; }
-      .state-badge[data-state="off"] { background: var(--off); color: white; }
-      .state-badge[data-state="sequencing"] { background: var(--seq); color: white; animation: pulse 1.5s infinite; }
-      .state-badge[data-state="error"] { background: var(--error); color: white; }
-      .state-badge[data-state="mixed"] { background: var(--error); color: white; }
+      [data-state="on"] { background: var(--on); }
+      [data-state="off"] { background: var(--off); }
+      [data-state="mixed"], [data-state="error"], [data-state="offline"] { background: var(--error); }
+      [data-state="sequencing"], [data-state="busy"], [data-state="updating"] { background: var(--seq); animation: pulse 1.5s infinite; }
 
       @keyframes pulse {
         0% { opacity: 1; }
@@ -111,6 +128,7 @@
         transition: opacity 0.2s;
         text-decoration: none;
         text-align: center;
+        font-family: inherit;
       }
 
       button:active { transform: scale(0.98); }
@@ -119,7 +137,14 @@
       .btn-ghost { background: transparent; color: var(--accent); border: 1px solid var(--accent); }
       .btn-primary { background: var(--accent); color: white; }
       .btn-danger { background: var(--off); color: white; }
-      button:disabled { opacity: 0.5; cursor: not-allowed; }
+      button:disabled { opacity: 0.4; cursor: not-allowed; }
+
+      .total-row {
+        display: flex;
+        justify-content: space-between;
+        border-bottom: 1px solid var(--border);
+        padding-bottom: 0.5rem;
+      }
 
       .strips-list {
         display: flex;
@@ -129,6 +154,7 @@
 
       .strip-card {
         border: 1px solid var(--border);
+        border-left: 4px solid var(--muted);
         border-radius: 0.75rem;
         padding: 1rem;
         background: color-mix(in srgb, var(--accent) 3%, transparent);
@@ -136,17 +162,37 @@
         flex-direction: column;
         gap: 0.5rem;
       }
+      .strip-card[data-state="on"] { border-left-color: var(--on); }
+      .strip-card[data-state="off"] { border-left-color: var(--off); }
+      .strip-card[data-state="mixed"], .strip-card[data-state="offline"] { border-left-color: var(--error); }
+      .strip-card[data-state="busy"] { border-left-color: var(--seq); }
 
       .strip-header {
         display: flex;
         justify-content: space-between;
         align-items: center;
+        gap: 0.5rem;
+        flex-wrap: wrap;
       }
 
-      .strip-info { flex: 1; cursor: pointer; }
-
+      .strip-info {
+        flex: 1;
+        min-width: 10rem;
+        background: none;
+        color: inherit;
+        padding: 0;
+        text-align: left;
+        font-weight: normal;
+        display: flex;
+        flex-direction: column;
+        gap: 0.2rem;
+      }
+      .strip-info:active { transform: none; }
+      .rack-line { display: flex; align-items: center; gap: 0.5rem; }
       .rack-title { font-weight: bold; }
+      .chevron { color: var(--muted); font-size: 0.75rem; }
       .amps { font-weight: bold; color: var(--accent); }
+      .amps.dim { color: var(--muted); font-weight: normal; }
 
       .rack-controls {
         display: flex;
@@ -154,28 +200,32 @@
         align-items: center;
       }
       .rack-controls button, .rack-controls .btn-link {
-        padding: 0.3rem 0.6rem;
-        font-size: 0.7rem;
+        padding: 0.45rem 0.75rem;
+        font-size: 0.75rem;
       }
 
       .outlets-grid {
         display: grid;
-        grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
+        grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
         gap: 0.5rem;
-        margin-top: 0.5rem;
-        padding-top: 1rem;
+        padding-top: 0.75rem;
         border-top: 1px solid var(--border);
       }
 
       .outlet-item {
         display: flex;
         justify-content: space-between;
+        align-items: center;
+        gap: 0.25rem;
         font-size: 0.8rem;
-        padding: 0.25rem 0.5rem;
+        padding: 0.35rem 0.5rem;
         border-radius: 0.25rem;
         background: var(--bg);
-        cursor: pointer;
+        color: inherit;
+        font-weight: normal;
+        text-align: left;
       }
+      .outlet-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
       .dot {
         width: 8px;
@@ -183,17 +233,27 @@
         border-radius: 50%;
         display: inline-block;
         margin-right: 4px;
+        flex: none;
       }
       .dot.on { background: var(--on); box-shadow: 0 0 5px var(--on); }
       .dot.off { background: var(--off); opacity: 0.4; }
 
-      /* Settings Styles */
+      .diag {
+        font-size: 0.75rem;
+        color: var(--muted);
+        word-break: break-word;
+      }
+      .diag.err { color: var(--error); }
+      .hint { font-size: 0.85rem; color: var(--muted); margin: 0 0 1rem; }
+
+      /* Settings */
       .settings-row {
         display: flex;
         gap: 0.5rem;
         align-items: center;
         margin-bottom: 0.75rem;
       }
+      .settings-row .row-label { width: 7rem; font-size: 0.85rem; flex: none; }
       .settings-row input {
         flex: 1;
         padding: 0.5rem;
@@ -202,22 +262,35 @@
         background: var(--bg);
         color: var(--text);
         min-width: 0;
+        font-size: 0.95rem;
       }
+      .settings-row input:invalid { border-color: var(--off); }
       .settings-actions {
         display: flex;
         justify-content: space-between;
         gap: 1rem;
-        margin-top: 1rem;
+        margin-top: 0.5rem;
       }
+      .pins-actions { display: flex; gap: 0.75rem; }
+      .pins-actions button { flex: 1; }
 
-      .diag {
-        font-size: 0.7rem;
-        color: var(--muted);
-        word-break: break-all;
+      .toast {
+        position: fixed;
+        bottom: 1.5rem;
+        left: 50%;
+        transform: translateX(-50%);
+        max-width: calc(100% - 2rem);
+        padding: 0.75rem 1.25rem;
+        border-radius: 0.5rem;
+        background: var(--text);
+        color: var(--bg);
+        font-size: 0.9rem;
+        box-shadow: 0 6px 20px rgba(0,0,0,0.25);
+        z-index: 10;
       }
-      .diag.err { color: var(--error); }
+      .toast.err { background: var(--off); color: white; }
 
-      footer { color: var(--muted); font-size: 0.875rem; text-align: center; }
+      footer { color: var(--muted); font-size: 0.8rem; text-align: center; line-height: 1.6; }
       footer a { color: var(--accent); }
     </style>
   </head>
@@ -227,11 +300,13 @@
       <button id="btn-settings-toggle" class="btn-ghost" style="padding: 0.4rem 0.8rem; font-size: 0.8rem;">⚙ Settings</button>
     </header>
 
+    <div id="conn-banner" class="banner hidden" role="status"></div>
+
     <!-- Main Control View -->
     <main id="view-main" class="main-card">
       <div class="status-banner">
         <span>System Status</span>
-        <span id="system-state" class="state-badge" data-state="off">OFF</span>
+        <span id="system-state" class="state-badge">CONNECTING</span>
       </div>
 
       <div class="controls">
@@ -239,9 +314,9 @@
         <button id="btn-off" class="btn-off">SEQUENCE OFF</button>
       </div>
 
-      <div class="strip-item" style="border-bottom: 1px solid var(--border); padding-bottom: 0.5rem;">
+      <div class="total-row">
         <strong>Total Load</strong>
-        <span id="total-amps" class="amps" style="float: right;">-- A</span>
+        <span id="total-amps" class="amps">-- A</span>
       </div>
 
       <div id="strips-container" class="strips-list"></div>
@@ -249,268 +324,475 @@
 
     <!-- Settings View -->
     <main id="view-settings" class="main-card hidden">
-      <h3>Rack Configuration</h3>
-      <p style="font-size: 0.85rem; color: var(--muted); margin-bottom: 1.5rem;">Manage your power strips. Max 8 racks supported.</p>
-
-      <div id="config-list"></div>
-
-      <button id="btn-add-rack" class="btn-ghost" style="width: 100%; margin-top: 0.5rem;">+ Add Rack</button>
-
-      <div id="pins-block" class="hidden">
-        <h3 style="margin-top: 2rem;">Hardware Pins</h3>
-        <p style="font-size: 0.85rem; color: var(--muted); margin-bottom: 1rem;">GPIO numbers for the buttons and LED data line. Saving restarts the bridge.</p>
-        <div class="settings-row">
-          <span style="width: 110px; font-size: 0.85rem;">Master button</span>
-          <input id="pin-master" type="number" min="0" max="54">
-        </div>
-        <div class="settings-row">
-          <span style="width: 110px; font-size: 0.85rem;">LED data</span>
-          <input id="pin-led" type="number" min="0" max="54">
-        </div>
-        <div class="settings-row">
-          <span style="width: 110px; font-size: 0.85rem;">Rack buttons</span>
-          <input id="pin-rack" type="text" placeholder="e.g. 16,17,18,19">
-        </div>
-        <button id="btn-pins-save" class="btn-primary" style="width: 100%;">Save Pins &amp; Restart</button>
+      <div>
+        <h3>Rack Configuration</h3>
+        <p class="hint">Racks power on in this order (top first) and off in reverse. Up to 8 racks. Saving restarts the bridge; power to the racks is not affected.</p>
+        <div id="config-list"></div>
+        <button id="btn-add-rack" class="btn-ghost" style="width: 100%;">+ Add Rack</button>
       </div>
 
       <div class="settings-actions">
         <button id="btn-config-cancel" class="btn-ghost">Cancel</button>
-        <button id="btn-config-save" class="btn-primary">Save Changes</button>
+        <button id="btn-config-save" class="btn-primary">Save &amp; Restart</button>
+      </div>
+
+      <div id="pins-block" class="hidden">
+        <h3 style="margin-top: 1rem;">Hardware Pins</h3>
+        <p class="hint" id="pins-hint"></p>
+        <div class="settings-row">
+          <label class="row-label" for="pin-master">Master button</label>
+          <input id="pin-master" type="number" min="0" max="54" inputmode="numeric">
+        </div>
+        <div class="settings-row">
+          <label class="row-label" for="pin-led">LED data</label>
+          <input id="pin-led" type="number" min="0" max="54" inputmode="numeric">
+        </div>
+        <div class="settings-row">
+          <label class="row-label" for="pin-rack">Rack buttons</label>
+          <input id="pin-rack" type="text" placeholder="e.g. 16,17,18,19" inputmode="numeric">
+        </div>
+        <div class="pins-actions">
+          <button id="btn-pins-reset" class="btn-ghost">Reset to Defaults</button>
+          <button id="btn-pins-save" class="btn-primary">Save Pins &amp; Restart</button>
+        </div>
       </div>
     </main>
 
-    <footer>Refreshes every 2 seconds &middot; <a href="/log" target="_blank">Debug log</a></footer>
+    <footer id="footer">
+      <span id="footer-info">Connecting…</span><br>
+      <a href="/log" target="_blank" rel="noopener">Debug log</a>
+    </footer>
+
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
     <script>
-      const stateEl = document.getElementById('system-state');
-      const totalEl = document.getElementById('total-amps');
-      const container = document.getElementById('strips-container');
-      const btnOn = document.getElementById('btn-on');
-      const btnOff = document.getElementById('btn-off');
+      const $ = (id) => document.getElementById(id);
+      const stateEl = $('system-state');
+      const totalEl = $('total-amps');
+      const container = $('strips-container');
+      const btnOn = $('btn-on');
+      const btnOff = $('btn-off');
+      const viewMain = $('view-main');
+      const viewSettings = $('view-settings');
+      const btnSettingsToggle = $('btn-settings-toggle');
+      const configList = $('config-list');
+      const btnAddRack = $('btn-add-rack');
+      const banner = $('conn-banner');
 
-      const viewMain = document.getElementById('view-main');
-      const viewSettings = document.getElementById('view-settings');
-      const btnSettingsToggle = document.getElementById('btn-settings-toggle');
-      const configList = document.getElementById('config-list');
-      const btnAddRack = document.getElementById('btn-add-rack');
+      const POLL_MS = 2000;
+      const MAX_RACKS = 8;
+      const STATE_LABELS = { off: 'OFF', on: 'ON', mixed: 'MIXED', error: 'RACK OFFLINE', sequencing: 'SEQUENCING', updating: 'UPDATING' };
+      const HOST_RE = /^[A-Za-z0-9][A-Za-z0-9.:-]*$/;
 
+      let sys = null;           // last /status payload
+      let connected = false;
+      let failures = 0;
+      let restarting = false;
+      let inFlight = false, quickRefresh = false, pollTimer = null;
+      let structureKey = '';
+      let expanded = new Set();
       let currentConfig = [];
-      let currentPins = null;
-      let expandedRacks = new Set();
-      let lastStatusText = '';
 
-      // Diagnostic strings can contain raw HTTP payload snippets.
-      const esc = (s) => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+      // Everything from the bridge (names, IPs, error text) is untrusted text.
+      const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+      // The simulator predates some fields; fall back gracefully.
+      const isOnline = (s) => s.online ?? s.current_available ?? false;
+      const ampsValid = (s) => s.amps_valid ?? true;
 
-      async function update(force = false) {
+      // ---------- Toasts ----------
+      let toastTimer = null;
+      function toast(msg, isError = false) {
+        const t = $('toast');
+        t.textContent = msg;
+        t.classList.toggle('err', isError);
+        t.classList.remove('hidden');
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => t.classList.add('hidden'), isError ? 6000 : 2500);
+      }
+
+      // ---------- Networking ----------
+      async function post(url, body) {
+        const opts = { method: 'POST' };
+        if (body !== undefined) {
+          opts.headers = { 'Content-Type': 'application/json' };
+          opts.body = JSON.stringify(body);
+        }
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 8000);
         try {
-          const res = await fetch('/status');
-          const text = await res.text();
-          // Skip the DOM rebuild when nothing changed — keeps clicks reliable.
-          if (!force && text === lastStatusText) return;
-          lastStatusText = text;
-          const data = JSON.parse(text);
-
-          stateEl.textContent = data.power.toUpperCase();
-          stateEl.dataset.state = data.power;
-
-          const isBusy = data.power === 'sequencing';
-          btnOn.disabled = isBusy;
-          btnOff.disabled = isBusy;
-
-          totalEl.textContent = data.total_current.toFixed(2) + ' A';
-
-          container.innerHTML = '';
-          if (viewSettings.classList.contains('hidden')) {
-            currentConfig = data.strips.map(s => ({ name: s.name, ip: s.ip }));
-            currentPins = data.pins || null;
+          const res = await fetch(url, { ...opts, signal: ctrl.signal });
+          if (!res.ok) {
+            const text = (await res.text()).trim();
+            throw new Error(text || `HTTP ${res.status}`);
           }
-
-          data.strips.forEach((strip, i) => {
-            const card = document.createElement('div');
-            card.className = 'strip-card';
-
-            const isExpanded = expandedRacks.has(i);
-
-            card.innerHTML = `
-              <div class="strip-header">
-                <div class="strip-info" onclick="toggleRack(${i})">
-                  <span class="rack-title">${strip.name}</span>
-                  <span class="amps">${strip.current_available ? strip.current.toFixed(2) + ' A' : 'OFFLINE'}</span>
-                </div>
-                <div class="rack-controls">
-                  <a href="http://${strip.ip}" target="_blank" class="btn-link btn-ghost">🔗 Admin</a>
-                  <button class="btn-on" onclick="controlRack(${i}, 'on')">ON</button>
-                  <button class="btn-off" onclick="controlRack(${i}, 'off')">OFF</button>
-                </div>
-              </div>
-              ${!strip.current_available && strip.last_error ? `<div class="diag err">⚠ ${esc(strip.last_error)}</div>` : ''}
-              <div class="outlets-grid ${isExpanded ? '' : 'hidden'}">
-                ${strip.outlets ? strip.outlets.map((o, j) => `
-                  <div class="outlet-item" onclick="renameOutlet(${i}, ${j}, '${o.name}')">
-                    <span><span class="dot ${o.state ? 'on' : 'off'}"></span> ${o.name}</span>
-                    <span style="opacity: 0.6">${o.state ? 'ON' : 'OFF'}</span>
-                  </div>
-                `).join('') : '<p style="font-size: 0.7rem; opacity: 0.5;">No outlet telemetry</p>'}
-              </div>
-              ${isExpanded && strip.amps_debug ? `<div class="diag">Current sensor: ${esc(strip.amps_debug)}</div>` : ''}
-            `;
-            container.appendChild(card);
-          });
+          return res;
         } catch (e) {
-          stateEl.textContent = 'CONN ERROR';
-          stateEl.dataset.state = 'error';
+          if (e.name === 'AbortError') throw new Error('Bridge did not respond');
+          if (e instanceof TypeError) throw new Error('Cannot reach the bridge');
+          throw e;
+        } finally {
+          clearTimeout(timer);
         }
       }
 
-      window.toggleRack = (i) => {
-        if (expandedRacks.has(i)) expandedRacks.delete(i);
-        else expandedRacks.add(i);
-        update(true);
-      };
+      function schedule(ms) {
+        clearTimeout(pollTimer);
+        pollTimer = setTimeout(poll, ms);
+      }
 
-      window.controlRack = async (i, cmd) => {
+      function refreshSoon() {
+        if (inFlight) quickRefresh = true;
+        else schedule(300);
+      }
+
+      async function poll() {
+        if (inFlight) return;
+        inFlight = true;
+        clearTimeout(pollTimer);
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 4000);
         try {
-          await fetch(`/rack/${i}/${cmd}`);
-          setTimeout(() => update(true), 500);
-        } catch (e) { alert('Rack control failed'); }
-      };
-
-      window.renameOutlet = async (rackIdx, outletIdx, currentName) => {
-        const newName = prompt(`Enter new name for "${currentName}":`, currentName);
-        if (newName && newName !== currentName) {
-          try {
-            const res = await fetch(`/rack/${rackIdx}/outlet/${outletIdx}/rename`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ name: newName })
-            });
-            if (res.ok) update(true);
-            else alert('Rename failed');
-          } catch (e) { alert('Connection error during rename'); }
-        }
-      };
-
-      async function send(cmd) {
-        try {
-          stateEl.textContent = 'SENDING...';
-          stateEl.dataset.state = 'sequencing';
-          btnOn.disabled = true;
-          btnOff.disabled = true;
-          await fetch('/' + cmd);
-          setTimeout(() => update(true), 500);
+          const res = await fetch('/status', { cache: 'no-store', signal: ctrl.signal });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const data = await res.json();
+          if (restarting) { location.reload(); return; }
+          failures = 0;
+          sys = data;
+          setConnected(true);
+          render(data);
         } catch (e) {
-          alert('Failed to send command');
-          update(true);
+          failures++;
+          // One missed poll is normal on a busy network; two means trouble.
+          if (failures >= 2 || restarting) setConnected(false);
+        } finally {
+          clearTimeout(timer);
+          inFlight = false;
+          schedule(quickRefresh ? 300 : POLL_MS);
+          quickRefresh = false;
         }
+      }
+
+      function setConnected(ok) {
+        connected = ok;
+        if (ok) {
+          banner.classList.add('hidden');
+        } else {
+          banner.textContent = restarting ? 'Bridge is restarting… this page will reload when it is back.'
+                                          : 'Connection to the bridge lost. Retrying…';
+          banner.classList.remove('hidden');
+        }
+        viewMain.classList.toggle('stale', !ok);
+        updateGlobalControls();
+      }
+
+      // ---------- Rendering ----------
+      function updateGlobalControls() {
+        const power = sys?.power;
+        const busy = power === 'sequencing' || power === 'updating';
+        btnOn.disabled = busy || !connected;
+        btnOff.disabled = busy || !connected;
+      }
+
+      function fmtUptime(sec) {
+        const d = Math.floor(sec / 86400), h = Math.floor(sec % 86400 / 3600), m = Math.floor(sec % 3600 / 60);
+        return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${m}m`;
+      }
+
+      function render(d) {
+        stateEl.textContent = STATE_LABELS[d.power] || String(d.power).toUpperCase();
+        stateEl.dataset.state = d.power;
+        updateGlobalControls();
+
+        const anyAmps = d.strips.some(s => isOnline(s) && ampsValid(s));
+        totalEl.textContent = anyAmps ? Number(d.total_current).toFixed(2) + ' A' : '— A';
+
+        const key = d.strips.map(s => `${s.name}\u0000${s.ip}`).join('\u0001');
+        if (key !== structureKey) {
+          structureKey = key;
+          buildCards(d.strips);
+        }
+        d.strips.forEach((s, i) => updateCard(container.children[i], s, d.power));
+
+        const parts = [`Updated ${new Date().toLocaleTimeString()}`];
+        if (d.fw) parts.push(`v${d.fw}`);
+        if (d.uptime_s !== undefined) parts.push(`up ${fmtUptime(d.uptime_s)}`);
+        if (d.ip) parts.push(d.ip);
+        $('footer-info').textContent = parts.join(' · ');
+
+        if (viewSettings.classList.contains('hidden')) {
+          currentConfig = d.strips.map(s => ({ name: s.name, ip: s.ip }));
+        }
+      }
+
+      // Cards are built once per configuration and then updated in place, so
+      // a refresh never replaces a button the user is in the middle of clicking.
+      function buildCards(strips) {
+        container.innerHTML = strips.map((s, i) => `
+          <div class="strip-card" data-idx="${i}">
+            <div class="strip-header">
+              <button type="button" class="strip-info" data-act="toggle" aria-expanded="false" title="Show outlets">
+                <span class="rack-line">
+                  <span class="chevron">▸</span>
+                  <span class="rack-title">${esc(s.name)}</span>
+                  <span class="pill"></span>
+                </span>
+                <span class="amps"></span>
+              </button>
+              <div class="rack-controls">
+                <a href="http://${esc(s.ip)}" target="_blank" rel="noopener" class="btn-link btn-ghost" title="Open this strip's own web page">Admin</a>
+                <button class="btn-on" data-act="on">ON</button>
+                <button class="btn-off" data-act="off">OFF</button>
+              </div>
+            </div>
+            <div class="diag err hidden"></div>
+            <div class="outlets-grid hidden"></div>
+            <div class="diag sensor hidden"></div>
+          </div>`).join('');
+      }
+
+      function updateCard(card, s, power) {
+        if (!card) return;
+        const i = Number(card.dataset.idx);
+        const online = isOnline(s);
+        const busy = !!s.busy;
+        const polled = s.polled ?? true;
+
+        let pillState, pillText;
+        if (busy) { pillState = 'busy'; pillText = 'working…'; }
+        else if (!polled) { pillState = 'unknown'; pillText = 'connecting'; }
+        else if (!online) { pillState = 'offline'; pillText = 'offline'; }
+        else { pillState = s.state || 'unknown'; pillText = pillState; }
+        const pill = card.querySelector('.pill');
+        pill.textContent = pillText;
+        pill.dataset.state = pillState;
+        card.dataset.state = pillState;
+
+        const amps = card.querySelector('.amps');
+        amps.classList.toggle('dim', !online || !ampsValid(s));
+        if (!online) { amps.textContent = polled ? 'No connection' : ''; amps.title = ''; }
+        else if (!ampsValid(s)) { amps.textContent = '— A'; amps.title = 'No current reading from this strip'; }
+        else { amps.textContent = Number(s.current).toFixed(2) + ' A'; amps.title = ''; }
+
+        const err = card.querySelector('.diag.err');
+        const errText = !online && s.last_error ? '⚠ ' + s.last_error : '';
+        err.textContent = errText;
+        err.classList.toggle('hidden', !errText);
+
+        const blocked = busy || power === 'sequencing' || power === 'updating' || !connected;
+        card.querySelector('[data-act="on"]').disabled = blocked;
+        card.querySelector('[data-act="off"]').disabled = blocked;
+
+        const isExpanded = expanded.has(i);
+        card.querySelector('[data-act="toggle"]').setAttribute('aria-expanded', isExpanded);
+        card.querySelector('.chevron').textContent = isExpanded ? '▾' : '▸';
+        const grid = card.querySelector('.outlets-grid');
+        grid.classList.toggle('hidden', !isExpanded);
+        if (isExpanded) {
+          const outlets = s.outlets || [];
+          const html = outlets.length
+            ? outlets.map((o, j) => `
+                <button type="button" class="outlet-item" data-act="rename" data-outlet="${j}" title="Click to rename">
+                  <span class="outlet-name"><span class="dot ${o.state ? 'on' : 'off'}"></span>${esc(o.name)}</span>
+                  <span style="opacity: 0.6">${o.state ? 'ON' : 'OFF'}</span>
+                </button>`).join('')
+            : '<p class="diag">No outlet information yet.</p>';
+          if (grid.dataset.html !== html) { grid.innerHTML = html; grid.dataset.html = html; }
+        }
+        const sensor = card.querySelector('.diag.sensor');
+        const sensorText = isExpanded && s.amps_debug ? 'Current sensor: ' + s.amps_debug : '';
+        sensor.textContent = sensorText;
+        sensor.classList.toggle('hidden', !sensorText);
+      }
+
+      // ---------- Actions ----------
+      container.addEventListener('click', (e) => {
+        const el = e.target.closest('[data-act]');
+        const card = el?.closest('.strip-card');
+        if (!el || !card || el.disabled) return;
+        const i = Number(card.dataset.idx);
+        const act = el.dataset.act;
+        if (act === 'toggle') {
+          expanded.has(i) ? expanded.delete(i) : expanded.add(i);
+          if (sys) updateCard(card, sys.strips[i], sys.power);
+        } else if (act === 'on' || act === 'off') {
+          controlRack(i, act);
+        } else if (act === 'rename') {
+          renameOutlet(i, Number(el.dataset.outlet));
+        }
+      });
+
+      async function controlRack(i, cmd) {
+        const name = sys?.strips[i]?.name ?? `Rack ${i + 1}`;
+        if (cmd === 'off' && !confirm(`Turn OFF all outlets on "${name}"?`)) return;
+        try {
+          await post(`/rack/${i}/${cmd}`);
+          toast(`${name}: ${cmd.toUpperCase()} sent`);
+        } catch (e) {
+          toast(`${name}: ${e.message}`, true);
+        }
+        refreshSoon();
+      }
+
+      async function sequence(cmd) {
+        if (cmd === 'off' && !confirm('Sequence ALL racks OFF?')) return;
+        btnOn.disabled = btnOff.disabled = true;
+        stateEl.textContent = 'SENDING…';
+        stateEl.dataset.state = 'sequencing';
+        try {
+          await post('/' + cmd);
+        } catch (e) {
+          toast(`Sequence ${cmd.toUpperCase()} failed: ${e.message}`, true);
+        }
+        refreshSoon();
+      }
+
+      async function renameOutlet(rackIdx, outletIdx) {
+        const current = sys?.strips[rackIdx]?.outlets?.[outletIdx]?.name ?? '';
+        const input = prompt(`New name for "${current}" (up to 32 characters):`, current);
+        if (input === null) return;
+        const name = input.trim();
+        if (!name || name === current) return;
+        if (name.length > 32 || /[^\x20-\x7E]/.test(name)) {
+          toast('Names must be 1-32 plain ASCII characters', true);
+          return;
+        }
+        try {
+          await post(`/rack/${rackIdx}/outlet/${outletIdx}/rename`, { name });
+          toast('Rename sent');
+          setTimeout(refreshSoon, 1200);
+        } catch (e) {
+          toast(`Rename failed: ${e.message}`, true);
+        }
+      }
+
+      function enterRestarting() {
+        restarting = true;
+        showMain();
+        setConnected(false);
+        schedule(3000);
+      }
+
+      // ---------- Settings ----------
+      function showMain() {
+        viewMain.classList.remove('hidden');
+        viewSettings.classList.add('hidden');
+        btnSettingsToggle.textContent = '⚙ Settings';
       }
 
       btnSettingsToggle.onclick = () => {
         if (viewSettings.classList.contains('hidden')) {
+          if (sys) currentConfig = sys.strips.map(s => ({ name: s.name, ip: s.ip }));
           renderSettings();
           viewMain.classList.add('hidden');
           viewSettings.classList.remove('hidden');
           btnSettingsToggle.textContent = '✕ Close';
         } else {
-          viewMain.classList.remove('hidden');
-          viewSettings.classList.add('hidden');
-          btnSettingsToggle.textContent = '⚙ Settings';
+          showMain();
         }
       };
 
       function renderSettings() {
         configList.innerHTML = '';
-        currentConfig.forEach((strip, i) => {
-          const div = document.createElement('div');
-          div.className = 'settings-row';
-          div.innerHTML = `
-            <input type="text" value="${strip.name}" placeholder="Name" onchange="currentConfig[${i}].name=this.value">
-            <input type="text" value="${strip.ip}" placeholder="IP" onchange="currentConfig[${i}].ip=this.value">
-            <button class="btn-danger" style="padding: 0.5rem;" onclick="removeRack(${i})">✕</button>
-          `;
-          configList.appendChild(div);
+        currentConfig.forEach((rack, i) => {
+          const row = document.createElement('div');
+          row.className = 'settings-row';
+          row.innerHTML = `
+            <span style="width: 1.5rem; color: var(--muted); font-size: 0.85rem;">${i + 1}.</span>
+            <input type="text" maxlength="32" placeholder="Name (e.g. Amps)" aria-label="Rack ${i + 1} name">
+            <input type="text" maxlength="64" required pattern="[A-Za-z0-9][A-Za-z0-9.:\\-]*" placeholder="IP address" aria-label="Rack ${i + 1} IP address">
+            <button class="btn-danger" style="padding: 0.5rem 0.7rem;" title="Remove rack">✕</button>`;
+          const [nameIn, ipIn] = row.querySelectorAll('input');
+          nameIn.value = rack.name;
+          ipIn.value = rack.ip;
+          nameIn.oninput = () => { rack.name = nameIn.value; };
+          ipIn.oninput = () => { rack.ip = ipIn.value; };
+          const removeBtn = row.querySelector('button');
+          removeBtn.disabled = currentConfig.length <= 1;
+          removeBtn.onclick = () => { currentConfig.splice(i, 1); renderSettings(); };
+          configList.appendChild(row);
         });
-        btnAddRack.disabled = currentConfig.length >= 8;
+        btnAddRack.disabled = currentConfig.length >= MAX_RACKS;
 
         // Pin editing is firmware-only; the simulator doesn't report pins.
-        const pinsBlock = document.getElementById('pins-block');
-        if (currentPins) {
-          pinsBlock.classList.remove('hidden');
-          document.getElementById('pin-master').value = currentPins.master;
-          document.getElementById('pin-led').value = currentPins.led;
-          document.getElementById('pin-rack').value = currentPins.rack.join(',');
-        } else {
-          pinsBlock.classList.add('hidden');
+        const pins = sys?.pins;
+        $('pins-block').classList.toggle('hidden', !pins);
+        if (pins) {
+          $('pin-master').value = pins.master;
+          $('pin-led').value = pins.led;
+          $('pin-rack').value = pins.rack.join(',');
+          $('pins-hint').textContent = `GPIO numbers for the buttons and the LED data line. ` +
+            (pins.usable ? `Usable on ${sys.board || 'this board'}: ${pins.usable.join(', ')}. ` : '') +
+            `Rack buttons are listed in rack order. Saving restarts the bridge.`;
         }
-      }
-
-      function removeRack(i) {
-        currentConfig.splice(i, 1);
-        renderSettings();
       }
 
       btnAddRack.onclick = () => {
-        if (currentConfig.length < 8) {
-          currentConfig.push({ name: '', ip: '' });
-          renderSettings();
+        if (currentConfig.length >= MAX_RACKS) return;
+        currentConfig.push({ name: '', ip: '' });
+        renderSettings();
+        configList.lastElementChild.querySelectorAll('input')[1].focus();
+      };
+
+      $('btn-config-cancel').onclick = showMain;
+
+      $('btn-config-save').onclick = async () => {
+        const racks = currentConfig.map((r, i) => ({ name: r.name.trim() || `Rack ${i + 1}`, ip: r.ip.trim() }));
+        for (const [i, r] of racks.entries()) {
+          if (!HOST_RE.test(r.ip)) { toast(`Rack ${i + 1}: enter a valid IP address`, true); return; }
+          const dup = racks.findIndex(o => o.ip.toLowerCase() === r.ip.toLowerCase());
+          if (dup !== i) { toast(`Rack ${i + 1} uses the same IP as rack ${dup + 1}`, true); return; }
+        }
+        if (!confirm('Save rack settings and restart the bridge?\nPower to the racks is not affected.')) return;
+        try {
+          await post('/save_config', racks);
+          toast('Settings saved');
+          enterRestarting();
+        } catch (e) {
+          toast(`Not saved: ${e.message}`, true);
         }
       };
 
-      document.getElementById('btn-config-cancel').onclick = () => btnSettingsToggle.click();
-
-      document.getElementById('btn-config-save').onclick = async () => {
-        if (confirm('Save settings?')) {
-          try {
-            const res = await fetch('/save_config', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(currentConfig)
-            });
-            if (res.ok) {
-              alert('Settings saved.');
-              btnSettingsToggle.click();
-              update(true);
-            } else {
-              alert('Error saving settings.');
-            }
-          } catch (e) {
-            alert('Failed to connect to bridge.');
-          }
-        }
-      };
-
-      document.getElementById('btn-pins-save').onclick = async () => {
-        const master = parseInt(document.getElementById('pin-master').value);
-        const led = parseInt(document.getElementById('pin-led').value);
-        const rack = document.getElementById('pin-rack').value
-          .split(',').map(s => parseInt(s.trim())).filter(n => !isNaN(n));
-        if (isNaN(master) || isNaN(led) || rack.length === 0) {
-          alert('Enter valid GPIO numbers (rack buttons comma-separated).');
+      $('btn-pins-save').onclick = async () => {
+        const master = Number($('pin-master').value);
+        const led = Number($('pin-led').value);
+        const rackText = $('pin-rack').value.trim();
+        const rack = rackText ? rackText.split(/[\s,]+/).filter(Boolean).map(Number) : [];
+        const all = [master, led, ...rack];
+        if ($('pin-master').value === '' || $('pin-led').value === '' || all.some(n => !Number.isInteger(n))) {
+          toast('Enter whole GPIO numbers (rack buttons separated by commas)', true);
           return;
         }
-        if (confirm('Save pin configuration and restart the bridge?')) {
-          try {
-            const res = await fetch('/save_pins', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ master, led, rack })
-            });
-            if (res.ok) {
-              alert('Pins saved. The bridge is restarting.');
-              btnSettingsToggle.click();
-            } else {
-              alert('Error saving pins: ' + await res.text());
-            }
-          } catch (e) { alert('Failed to connect to bridge.'); }
+        const usable = sys?.pins?.usable;
+        const bad = usable ? all.find(n => !usable.includes(n)) : undefined;
+        if (bad !== undefined) { toast(`GPIO ${bad} can't be used on this board`, true); return; }
+        const dup = all.find((n, i) => all.indexOf(n) !== i);
+        if (dup !== undefined) { toast(`GPIO ${dup} is assigned more than once`, true); return; }
+        if (rack.length > MAX_RACKS) { toast(`At most ${MAX_RACKS} rack buttons`, true); return; }
+        if (!confirm('Save pin configuration and restart the bridge?')) return;
+        try {
+          await post('/save_pins', { master, led, rack });
+          toast('Pins saved');
+          enterRestarting();
+        } catch (e) {
+          toast(`Not saved: ${e.message}`, true);
         }
       };
 
-      btnOn.onclick = () => send('on');
-      btnOff.onclick = () => send('off');
+      $('btn-pins-reset').onclick = async () => {
+        if (!confirm('Reset all pins to the firmware defaults and restart the bridge?')) return;
+        try {
+          await post('/save_pins', { reset: true });
+          toast('Pins reset');
+          enterRestarting();
+        } catch (e) {
+          toast(`Reset failed: ${e.message}`, true);
+        }
+      };
 
-      setInterval(() => update(), 2000);
-      update();
+      btnOn.onclick = () => sequence('on');
+      btnOff.onclick = () => sequence('off');
+
+      poll();
     </script>
   </body>
 </html>

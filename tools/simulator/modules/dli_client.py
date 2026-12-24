@@ -27,26 +27,38 @@ class DigitalLoggersClient:
             # We will try multiple keys if it's JSON, or direct text if not
             amps = 0.0
             found_amps = False
-            endpoints = ["/restapi/relay/amps/", "/restapi/relay/current/", "/restapi/relay/status/", "/amps"]
+            endpoints = ["/restapi/meter/values/", "/restapi/relay/amps/", "/restapi/relay/current/",
+                         "/restapi/relay/status/", "/amps"]
 
-            # Helper to extract from various formats
+            # Mirrors extractAmps() in the firmware: only a real number counts.
+            def from_json(data, depth=0):
+                if depth > 3 or isinstance(data, bool):
+                    return None
+                if isinstance(data, (int, float)):
+                    return float(data)
+                if isinstance(data, dict):
+                    for k in ["value", "amps", "current", "reading"]:
+                        v = data.get(k)
+                        if isinstance(v, (int, float)) and not isinstance(v, bool):
+                            return float(v)
+                    for k, v in data.items():
+                        lk = k.lower()
+                        if "current" in lk or lk == "amps" or "ampere" in lk:
+                            found = from_json(v, depth + 1)
+                            if found is not None:
+                                return found
+                if isinstance(data, list) and data:
+                    return from_json(data[0], depth + 1)
+                return None
+
             def extract(text):
                 try:
-                    # Case 1: Plain number
                     return float(text.strip())
                 except ValueError:
                     try:
-                        # Case 2: JSON object
-                        data = json.loads(text)
-                        if isinstance(data, dict):
-                            # Try common keys
-                            for k in ["value", "amps", "current", "reading"]:
-                                if k in data: return float(data[k])
-                        elif isinstance(data, list):
-                            # Some APIs return an array of values
-                            return float(data[0])
-                    except: pass
-                return None
+                        return from_json(json.loads(text))
+                    except Exception:
+                        return None
 
             cached = self.working_endpoints.get(ip)
             if cached:

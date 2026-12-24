@@ -2,6 +2,10 @@
 #define DIAG_LOG_H
 
 #include <Arduino.h>
+#include "esp_timer.h"
+
+// Seconds since boot; 64-bit, so unlike millis() it never wraps.
+inline uint32_t uptimeSeconds() { return (uint32_t)(esp_timer_get_time() / 1000000ULL); }
 
 // Ring buffer of recent diagnostic events, mirrored to Serial and served
 // at /log so failures can be inspected without a serial cable. RAM-only:
@@ -11,8 +15,8 @@ public:
   void begin() { mutex = xSemaphoreCreateMutex(); }
 
   void log(const String& msg) {
-    uint32_t s = millis() / 1000;
-    char ts[16];
+    uint32_t s = uptimeSeconds();
+    char ts[20];
     snprintf(ts, sizeof(ts), "[%lu:%02lu:%02lu] ", (unsigned long)(s / 3600),
              (unsigned long)(s / 60 % 60), (unsigned long)(s % 60));
     String line = String(ts) + msg;

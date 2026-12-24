@@ -3,6 +3,7 @@ import requests
 def debug(ip):
     auth = ("admin", "1234")
     endpoints = [
+        "/restapi/meter/values/",
         "/restapi/relay/amps/",
         "/restapi/relay/current/",
         "/restapi/relay/status/",

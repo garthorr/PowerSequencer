@@ -55,6 +55,7 @@ class StateManager:
                         "name": r.name,
                         "ip": r.ip,
                         "state": r.state,
+                        "online": r.online,
                         "current": round(r.current, 2),
                         "current_available": r.current_available,
                         "outlets": [

@@ -17,6 +17,9 @@ class SequenceEngine:
             self.manager.set_sequencing(True)
             racks = self.settings.get_racks()
             delay = self.settings.settings.get("sequence_delay_ms", 1500) / 1000.0
+            # OFF runs in reverse order, matching the firmware.
+            if command == "OFF":
+                racks = list(reversed(racks))
 
             for i, rack in enumerate(racks):
                 print(f"Sequencing {rack['name']} -> {command}")
