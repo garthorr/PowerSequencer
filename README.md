@@ -89,7 +89,15 @@ The current-sensor search tries `/restapi/meter/values/` first, then several leg
 | `/save_config` | POST | Save rack list (JSON array of `{name, ip}`), then restart |
 | `/save_pins` | POST | Save GPIO assignments (`{master, led, rack:[...]}`) or `{"reset":true}`, then restart |
 
-Power commands are **POST-only**: a `GET` returns 405. This stops link previews, browser prefetching or a revisited bookmark from switching equipment. Example: `curl -X POST http://<bridge>/off`. Errors come back as plain-text messages with a 4xx/5xx status.
+Power commands are **POST-only**: a `GET` returns 405. This stops link previews, browser prefetching or a revisited bookmark from switching equipment.
+
+Every POST must also send an **`X-Requested-With` header** (any value), or it gets 403. Browsers won't let another website add that header, so a malicious page open on a computer on your network can't switch racks or change settings. Example:
+
+```bash
+curl -X POST -H 'X-Requested-With: curl' http://<bridge>/off
+```
+
+Errors come back as plain-text messages with a 4xx/5xx status.
 
 ---
 
@@ -106,7 +114,7 @@ For development or testing without hardware:
 ## Firmware Deployment (ESP32)
 
 1.  Open `firmware/MasterBridge/MasterBridge.ino` in the Arduino IDE.
-2.  Install the **ArduinoJson** and **Adafruit_NeoPixel** libraries.
+2.  Install the **ArduinoJson** (version 7 or newer) and **Adafruit NeoPixel** libraries from the Library Manager.
 3.  Edit `Config.h` to set your networking mode (Wired/Wi-Fi) and credentials.
     *   Optional: set `USE_STATIC_IP` to `1` and fill in `STATIC_IP` / `STATIC_GATEWAY` / `STATIC_SUBNET` / `STATIC_DNS` to give the bridge a fixed address (default is DHCP).
     *   For wired Ethernet boards, also set `ETH_BOARD` to match your hardware:
@@ -115,6 +123,7 @@ For development or testing without hardware:
     *   ESP32-P4 boards require **arduino-esp32 core 3.x or newer** (install/update the "esp32" board package via Boards Manager).
     *   Set your Digital Loggers credentials (`DLI_USER` / `DLI_PASS`).
 4.  Flash to your hardware over USB.
+    *   Wi-Fi builds (`USE_ETHERNET 0`) fill about 97% of the default app partition. If a build reports it is too big, choose **Tools → Partition Scheme → Minimal SPIFFS (1.9MB APP with OTA)**. Ethernet builds fit comfortably (P4 about 79%, WT32-ETH01 about 70%).
 5.  Subsequent updates can go **over the air**: the bridge appears as a Network Port (`powersequencer`) in the Arduino IDE. Set `OTA_PASSWORD` in `Config.h` to require authentication.
 
 ### Updating the embedded dashboard

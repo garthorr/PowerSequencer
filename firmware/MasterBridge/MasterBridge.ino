@@ -33,6 +33,7 @@
 #    define ETH_MDIO_PIN  52
 #    define ETH_POWER_PIN 51
 #    define ETH_TYPE      ETH_PHY_IP101
+#    undef  ETH_CLK_MODE  // the core's P4 variants define the same value
 #    define ETH_CLK_MODE  ((eth_clock_mode_t)EMAC_CLK_EXT_IN)
 #  else
      // WT32-ETH01 / Olimex ESP32-POE: LAN8720 PHY, RMII, REF_CLK on GPIO0
@@ -66,17 +67,7 @@ uint8_t ledPin = LED_PIN;
 uint8_t rackButtonPins[MAX_STRIPS];
 uint8_t rackButtonCount = 0;
 
-// --- Async command processing ---
-enum class CmdType : uint8_t { SequenceAll, SingleRack, RenameOutlet };
-enum class CmdSource : uint8_t { Web, Button };
-struct Command {
-  CmdType type;
-  CmdSource source;
-  uint8_t rackIndex;
-  uint8_t outlet;
-  bool turnOn;
-  char name[MAX_OUTLET_NAME + 1];
-};
+// --- Async command processing (Command type lives in Types.h) ---
 QueueHandle_t cmdQueue;
 SemaphoreHandle_t stateMutex;  // guards powerStrips[] and rackPending[]
 TaskHandle_t netTaskHandle = nullptr;
@@ -110,6 +101,19 @@ void loadConfig();
 void networkTask(void* arg);
 bool networkUp();
 String localIp();
+void sendText(int code, const String& msg);
+
+// Wraps a POST handler with the X-Requested-With check (see setup()).
+std::function<void()> guarded(std::function<void()> handler) {
+  return [handler]() {
+    if (server.header("X-Requested-With").length() == 0) {
+      sendText(403, "Missing X-Requested-With header (any value), e.g. "
+                    "curl -X POST -H 'X-Requested-With: curl' http://<bridge>/off");
+      return;
+    }
+    handler();
+  };
+}
 
 // ---------------------------------------------------------------------------
 // Networking
@@ -154,16 +158,10 @@ const char* resetReasonStr() {
 // can't switch power. A button already held at boot is ignored until it is
 // released, so a stuck button can't toggle racks after a power blip.
 // ---------------------------------------------------------------------------
-struct Button {
-  uint8_t pin = 0;
-  bool stable = false;
-  bool lastRaw = false;
-  uint32_t lastChange = 0;
-};
-Button masterBtn;
-Button rackBtns[MAX_STRIPS];
+DebouncedButton masterBtn;
+DebouncedButton rackBtns[MAX_STRIPS];
 
-void initButton(Button& b, uint8_t pin, const String& label) {
+void initButton(DebouncedButton& b, uint8_t pin, const String& label) {
   b.pin = pin;
   b.lastRaw = b.stable = digitalRead(pin) == LOW;
   b.lastChange = millis();
@@ -171,7 +169,7 @@ void initButton(Button& b, uint8_t pin, const String& label) {
   if (!pinHasPullup(pin)) DiagLog.log(label + " is on GPIO" + String(pin) + ", which has no internal pull-up: wire a 10k resistor to 3.3V");
 }
 
-bool buttonPressed(Button& b, uint32_t now) {
+bool buttonPressed(DebouncedButton& b, uint32_t now) {
   bool raw = digitalRead(b.pin) == LOW;
   if (raw != b.lastRaw) {
     b.lastRaw = raw;
@@ -266,15 +264,22 @@ void setup() {
   });
   ArduinoOTA.begin();
 
+  // Every POST must carry an X-Requested-With header. A web page from another
+  // site can't add one without a CORS preflight, which this server never
+  // approves, so a malicious page open on a LAN machine can't switch racks or
+  // rewrite the config ("simple" cross-site POSTs need no preflight).
+  static const char* collected[] = { "X-Requested-With" };
+  server.collectHeaders(collected, 1);
+
   server.on("/", HTTP_GET, handleRoot);
   server.on("/status", HTTP_GET, handleStatus);
   server.on("/log", HTTP_GET, handleLog);
-  server.on("/save_config", HTTP_POST, handleSaveConfig);
-  server.on("/save_pins", HTTP_POST, handleSavePins);
-  server.on("/on", HTTP_POST, []() { handleSequence(true); });
-  server.on("/off", HTTP_POST, []() { handleSequence(false); });
-  server.on(UriBraces("/rack/{}/outlet/{}/rename"), HTTP_POST, handleRename);
-  server.on(UriBraces("/rack/{}/{}"), HTTP_POST, handleRackCommand);
+  server.on("/save_config", HTTP_POST, guarded(handleSaveConfig));
+  server.on("/save_pins", HTTP_POST, guarded(handleSavePins));
+  server.on("/on", HTTP_POST, guarded([]() { handleSequence(true); }));
+  server.on("/off", HTTP_POST, guarded([]() { handleSequence(false); }));
+  server.on(UriBraces("/rack/{}/outlet/{}/rename"), HTTP_POST, guarded(handleRename));
+  server.on(UriBraces("/rack/{}/{}"), HTTP_POST, guarded(handleRackCommand));
   server.onNotFound(handleNotFound);
   server.begin();
 
@@ -579,7 +584,7 @@ void loadConfig() {
   prefs.end();
 
   if (json.length() > 0) {
-    DynamicJsonDocument doc(3072);
+    JsonDocument doc;
     if (!deserializeJson(doc, json) && doc.is<JsonArray>()) {
       for (JsonVariant v : doc.as<JsonArray>()) {
         if (stripCount >= MAX_STRIPS) break;
@@ -607,7 +612,7 @@ void loadConfig() {
   }
 
   if (pinJson.length() > 0) {
-    DynamicJsonDocument doc(512);
+    JsonDocument doc;
     String err = "unreadable";
     if (!deserializeJson(doc, pinJson)) {
       int master = doc["master"] | -1;
@@ -688,7 +693,7 @@ void handleRename() {
   }
   if (outlet < 0) { sendText(404, "No such outlet"); return; }
 
-  DynamicJsonDocument doc(256);
+  JsonDocument doc;
   if (deserializeJson(doc, server.arg("plain"))) { sendText(400, "Invalid JSON"); return; }
   String name = doc["name"] | "";
   name.trim();
@@ -704,7 +709,7 @@ void handleRename() {
 }
 
 void handleSaveConfig() {
-  DynamicJsonDocument in(3072);
+  JsonDocument in;
   if (deserializeJson(in, server.arg("plain")) || !in.is<JsonArray>()) {
     sendText(400, "Expected a JSON list of racks");
     return;
@@ -715,7 +720,7 @@ void handleSaveConfig() {
     return;
   }
 
-  DynamicJsonDocument out(3072);
+  JsonDocument out;
   JsonArray outArr = out.to<JsonArray>();
   String seen[MAX_STRIPS];
   uint8_t n = 0;
@@ -732,7 +737,7 @@ void handleSaveConfig() {
       if (seen[k].equalsIgnoreCase(ip)) { sendText(400, label + ": " + ip + " is already used by rack " + String(k + 1)); return; }
     }
     seen[n++] = ip;
-    JsonObject o = outArr.createNestedObject();
+    JsonObject o = outArr.add<JsonObject>();
     o["name"] = name;
     o["ip"] = ip;
   }
@@ -750,7 +755,7 @@ void handleSaveConfig() {
 }
 
 void handleSavePins() {
-  DynamicJsonDocument doc(512);
+  JsonDocument doc;
   if (deserializeJson(doc, server.arg("plain")) || !doc.is<JsonObject>()) { sendText(400, "Invalid JSON"); return; }
 
   if (doc["reset"] | false) {
@@ -775,10 +780,10 @@ void handleSavePins() {
   String err = validatePins(master, led, rack, n);
   if (err.length()) { sendText(400, err); return; }
 
-  DynamicJsonDocument out(512);
+  JsonDocument out;
   out["master"] = master;
   out["led"] = led;
-  JsonArray outRack = out.createNestedArray("rack");
+  JsonArray outRack = out["rack"].to<JsonArray>();
   for (uint8_t i = 0; i < n; i++) outRack.add(rack[i]);
   String body;
   serializeJson(out, body);
@@ -794,7 +799,7 @@ void handleSavePins() {
 }
 
 void handleStatus() {
-  DynamicJsonDocument doc(12288);
+  JsonDocument doc;
   doc["power"] = SYS_STATE_NAMES[(uint8_t)globalState];
   doc["fw"] = FW_VERSION;
   doc["board"] = BOARD_NAME;
@@ -805,13 +810,13 @@ void handleStatus() {
   doc["heap_min"] = ESP.getMinFreeHeap();
   if (netTaskHandle) doc["net_stack_free"] = uxTaskGetStackHighWaterMark(netTaskHandle);
 
-  JsonArray strips = doc.createNestedArray("strips");
+  JsonArray strips = doc["strips"].to<JsonArray>();
   float totalCurrent = 0;
   {
     StateLock lock;
     for (uint8_t i = 0; i < stripCount; i++) {
       const PowerStrip& p = powerStrips[i];
-      JsonObject s = strips.createNestedObject();
+      JsonObject s = strips.add<JsonObject>();
       s["name"] = p.name;
       s["ip"] = p.ip;
       s["state"] = p.everPolled ? STRIP_STATE_NAMES[(uint8_t)p.state] : "unknown";
@@ -824,9 +829,9 @@ void handleStatus() {
       s["last_error"] = p.lastError;
       s["amps_debug"] = p.ampsDebug;
       if (p.online && p.ampsValid) totalCurrent += p.amps;
-      JsonArray outlets = s.createNestedArray("outlets");
+      JsonArray outlets = s["outlets"].to<JsonArray>();
       for (uint8_t j = 0; j < p.outletCount; j++) {
-        JsonObject o = outlets.createNestedObject();
+        JsonObject o = outlets.add<JsonObject>();
         o["name"] = p.outlets[j].name;
         o["state"] = p.outlets[j].state;
       }
@@ -834,23 +839,27 @@ void handleStatus() {
   }
   doc["total_current"] = totalCurrent;
 
-  JsonObject pins = doc.createNestedObject("pins");
+  JsonObject pins = doc["pins"].to<JsonObject>();
   pins["master"] = masterButtonPin;
   pins["led"] = ledPin;
-  JsonArray rackPins = pins.createNestedArray("rack");
+  JsonArray rackPins = pins["rack"].to<JsonArray>();
   for (uint8_t i = 0; i < rackButtonCount; i++) rackPins.add(rackButtonPins[i]);
-  JsonArray usable = pins.createNestedArray("usable");
+  JsonArray usable = pins["usable"].to<JsonArray>();
   for (uint8_t p : USABLE_PINS) usable.add(p);
 
+  // The document grows on the heap; never send a silently truncated status.
+  if (doc.overflowed()) {
+    DiagLog.log("Out of memory building /status (free heap " + String(ESP.getFreeHeap()) + ")");
+    sendText(503, "Bridge is low on memory");
+    return;
+  }
   String res;
   serializeJson(doc, res);
-  server.sendHeader("Access-Control-Allow-Origin", "*");
   server.sendHeader("Cache-Control", "no-store");
   server.send(200, "application/json", res);
 }
 
 void handleLog() {
-  server.sendHeader("Access-Control-Allow-Origin", "*");
   sendText(200, DiagLog.dump());
 }
 

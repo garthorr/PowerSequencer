@@ -35,6 +35,12 @@ def log():
     # The firmware serves its diagnostic ring buffer here.
     return "Simulator: no diagnostic log available.", 200, {"Content-Type": "text/plain"}
 
+@app.before_request
+def require_requested_with():
+    # Same CSRF guard as the firmware: every POST needs X-Requested-With.
+    if request.method == "POST" and not request.headers.get("X-Requested-With"):
+        return "Missing X-Requested-With header (any value)", 403
+
 # Power commands are POST-only, matching the firmware.
 @app.route("/on", methods=["POST"])
 def sequence_on():

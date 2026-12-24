@@ -6,7 +6,13 @@
 
 // Human-readable HTTP result for log lines: library errors (timeouts,
 // refused connections) come back as negative codes from HTTPClient.
+// Pseudo status code for a reply we refused to read because it was too big.
+const int DLI_RESPONSE_TOO_LARGE = -1000;
+const int DLI_MAX_RESPONSE_BYTES = 16384;
+
 String httpCodeStr(int code) {
+  if (code == DLI_RESPONSE_TOO_LARGE)
+    return "reply over " + String(DLI_MAX_RESPONSE_BYTES / 1024) + " KB (is this IP really a DLI strip?)";
   String out = "HTTP " + String(code);
   if (code < 0) out += " (" + HTTPClient::errorToString(code) + ")";
   else if (code == 401) out += " (auth rejected - check DLI_USER/DLI_PASS)";
@@ -26,6 +32,20 @@ bool dliBegin(HTTPClient& http, const String& ip, const String& path,
   if (!http.begin("http://" + ip + path)) return false;
   http.setAuthorization(DLI_USER, DLI_PASS);
   return true;
+}
+
+// GET after dliBegin(). The body is read only on a 200 with a sane size:
+// a mistyped IP that lands on some other device's large web page must not
+// exhaust the heap. (A reply without Content-Length reports -1 and is read.)
+int dliGet(HTTPClient& http, String& payload) {
+  payload = "";
+  int code = http.GET();
+  if (code == 200) {
+    if (http.getSize() > DLI_MAX_RESPONSE_BYTES) code = DLI_RESPONSE_TOO_LARGE;
+    else payload = http.getString();
+  }
+  http.end();
+  return code;
 }
 
 String urlEncode(const String& s) {

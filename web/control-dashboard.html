@@ -412,9 +412,10 @@
 
       // ---------- Networking ----------
       async function post(url, body) {
-        const opts = { method: 'POST' };
+        // X-Requested-With is required by the bridge for every POST (CSRF guard).
+        const opts = { method: 'POST', headers: { 'X-Requested-With': 'dashboard' } };
         if (body !== undefined) {
-          opts.headers = { 'Content-Type': 'application/json' };
+          opts.headers['Content-Type'] = 'application/json';
           opts.body = JSON.stringify(body);
         }
         const ctrl = new AbortController();

@@ -61,7 +61,7 @@ bool extractAmps(const String& raw, float& out) {
     }
   }
 
-  DynamicJsonDocument doc(4096);
+  JsonDocument doc;
   if (deserializeJson(doc, payload)) return false;
   return amperageFromJson(doc.as<JsonVariantConst>(), out, 0);
 }
@@ -98,11 +98,8 @@ void pollAmps(PowerStrip& s) {
   if (s.workingEndpoint.length() > 0) {
     int code = -1;
     String payload;
-    if (dliBegin(http, s.ip, s.workingEndpoint, POLL_CONNECT_TIMEOUT_MS, POLL_READ_TIMEOUT_MS)) {
-      code = http.GET();
-      if (code == 200) payload = http.getString();
-      http.end();
-    }
+    if (dliBegin(http, s.ip, s.workingEndpoint, POLL_CONNECT_TIMEOUT_MS, POLL_READ_TIMEOUT_MS))
+      code = dliGet(http, payload);
     float val;
     if (code == 200 && extractAmps(payload, val)) {
       s.amps = val;
@@ -125,11 +122,8 @@ void pollAmps(PowerStrip& s) {
   for (const char* ep : AMPS_ENDPOINTS) {
     int code = -1;
     String payload;
-    if (dliBegin(http, s.ip, ep, POLL_CONNECT_TIMEOUT_MS, POLL_READ_TIMEOUT_MS)) {
-      code = http.GET();
-      if (code == 200) payload = http.getString();
-      http.end();
-    }
+    if (dliBegin(http, s.ip, ep, POLL_CONNECT_TIMEOUT_MS, POLL_READ_TIMEOUT_MS))
+      code = dliGet(http, payload);
     float val;
     if (code == 200 && extractAmps(payload, val)) {
       s.amps = val;
@@ -171,21 +165,18 @@ void pollStrip(PowerStrip& s, bool networkUp) {
     recordPollFailure(s, "invalid address '" + s.ip + "'");
     return;
   }
-  code = http.GET();
-  if (code == 200) payload = http.getString();
-  http.end();
+  code = dliGet(http, payload);
 
   if (code != 200) {
     recordPollFailure(s, "outlet list " + httpCodeStr(code));
     return;
   }
 
-  // Keep only the fields we use: DLI outlet objects carry several more,
-  // which could otherwise exhaust a fixed-size document.
-  StaticJsonDocument<64> filter;
+  // Keep only the fields we use: DLI outlet objects carry several more.
+  JsonDocument filter;
   filter[0]["name"] = true;
   filter[0]["state"] = true;
-  DynamicJsonDocument doc(3072);
+  JsonDocument doc;
   DeserializationError err = deserializeJson(doc, payload, DeserializationOption::Filter(filter));
   if (err || !doc.is<JsonArray>()) {
     recordPollFailure(s, String("outlet list unreadable (") + (err ? err.c_str() : "not a list") +

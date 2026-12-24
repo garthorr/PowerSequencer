@@ -35,4 +35,24 @@ struct PowerStrip {
 
 enum class SystemState : uint8_t { Off, On, Mixed, Error, Sequencing, Updating };
 
+// Declared here rather than in MasterBridge.ino: the Arduino build generates
+// function prototypes at the top of the .ino, before any type defined there.
+enum class CmdType : uint8_t { SequenceAll, SingleRack, RenameOutlet };
+enum class CmdSource : uint8_t { Web, Button };
+struct Command {
+  CmdType type;
+  CmdSource source;
+  uint8_t rackIndex;
+  uint8_t outlet;
+  bool turnOn;
+  char name[MAX_OUTLET_NAME + 1];
+};
+
+struct DebouncedButton {
+  uint8_t pin = 0;
+  bool stable = false;    // debounced state: true = pressed
+  bool lastRaw = false;
+  uint32_t lastChange = 0;
+};
+
 #endif
